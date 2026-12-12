@@ -9,9 +9,10 @@
  *   job.txt    lines  rsrc1 <hex> | rsrc2 <hex> | threads <x> <y> <z> | groups <x> <y> <z> | wave <32|64>
  *                     | sgprs <hex> ... (user SGPRs s0.., as many as RSRC2's USER_SGPR field)
  *                     | page <console VA hex>   (one per 64 KiB page, in the order of pages.bin)
- *                     | prt <lo hex> <hi hex>   (optional: every gap in [lo, hi) between the mapped pages becomes a PRT
- *                       mapping, reads 0 and writes dropped, so a stray access cannot fault: on RDNA2 a fault stalls
- *                       the wave, the ring times out, and a failed ring reset ends in a full GPU reset)
+ *                     | prt <lo hex> <hi hex>   (optional, up to 8: every gap in [lo, hi) between the mapped pages becomes
+ *                       a PRT mapping, reads 0 and writes dropped, so a stray access cannot fault: on RDNA2 a fault
+ *                       stalls the wave, the ring times out, and a failed ring reset ends in a full GPU reset. An
+ *                       address with bit 47 set is taken as the 48-bit form of the high half)
  *   pages.bin  the pages' contents before the dispatch, 64 KiB each
  * It writes pages_out.bin, the same pages after the dispatch. Exit 0 ok, 2 usage or job error, 3 failure (a dispatch
  * that does not finish before the fence timeout is one; the kernel driver may reset sooner on a fault), 77 no usable device.
@@ -60,6 +61,11 @@ struct page_alias {
 /* libdrm's device-wide allocator reserves part of the high VA range for PRT. Console VAs can live in that range,
  * so use a separate allocator for this replay context and reserve collisions across all of our BOs ourselves. */
 static amdgpu_va_manager_handle replay_va;
+
+/* a 48-bit VA with bit 47 set in the 64-bit form the kernel and libdrm take */
+static uint64_t canonical(uint64_t va) {
+    return (va & (1ull << 47)) ? (va | 0xffff000000000000ull) : va;
+}
 
 /* `at` 0: anywhere in the high half; else exactly there */
 static int allocate(amdgpu_device_handle dev, struct buffer *b, uint64_t size, unsigned heap, uint64_t at) {
@@ -122,7 +128,9 @@ int main(int argc, char **argv) {
     static uint64_t page_va[MAX_PAGES];
     static struct page_alias aliases[MAX_ALIASES];
     unsigned naliases = 0;
-    uint64_t prt_lo = 0, prt_hi = 0;
+    /* PRT windows, canonical addresses */
+    uint64_t prt_lo[8], prt_hi[8];
+    unsigned nwindows = 0;
     snprintf(path, sizeof path, "%s/job.txt", argv[1]);
     FILE *job = fopen(path, "r");
     if (!job) { perror(path); return 2; }
@@ -150,8 +158,15 @@ int main(int argc, char **argv) {
             page_va[npages++] = strtoull(line + 5, NULL, 16);
         } else if (!strncmp(line, "prt ", 4)) {
             char *end;
-            prt_lo = strtoull(line + 4, &end, 16);
-            prt_hi = strtoull(end, NULL, 16);
+            if (nwindows >= 8) { fprintf(stderr, "too many prt windows\n"); return 2; }
+            prt_lo[nwindows] = canonical(strtoull(line + 4, &end, 16));
+            prt_hi[nwindows] = canonical(strtoull(end, NULL, 16));
+            /* a window ends at most at the top of its half: never across the hole */
+            if (prt_hi[nwindows] <= prt_lo[nwindows] || (prt_lo[nwindows] >> 63) != ((prt_hi[nwindows] - 1) >> 63)) {
+                fprintf(stderr, "invalid prt window\n");
+                return 2;
+            }
+            nwindows++;
         } else if (!strncmp(line, "alias ", 6)) {
             if (naliases >= MAX_ALIASES) { fprintf(stderr, "too many page aliases\n"); return 2; }
             char *end;
@@ -261,52 +276,66 @@ int main(int argc, char **argv) {
             return 3;
         }
     }
-    /* the gaps in [prt_lo, prt_hi): PRT, no memory behind them */
+    /* the gaps in each PRT window: PRT, no memory behind them. Everything already mapped is taken, in canonical form:
+     * the capture pages, their descriptor aliases, and the code and command buffers (somewhere in the high half) */
     unsigned nprt = 0;
-    if (prt_hi > prt_lo) {
-        const uint64_t lo = (prt_lo + PAGE - 1) & ~(uint64_t)(PAGE - 1), hi = prt_hi & ~(uint64_t)(PAGE - 1);
-        uint64_t *taken = calloc((size_t)nruns + naliases, 2 * sizeof *taken);
+    if (nwindows) {
+        const unsigned cap = nruns + naliases + 2;
+        uint64_t *taken = calloc((size_t)cap, 2 * sizeof *taken);
         unsigned nt = 0;
         for (unsigned k = 0; k < nruns; k++) taken[2 * nt] = runs[k].address, taken[2 * nt++ + 1] = runs[k].address + runs[k].size;
-        for (unsigned k = 0; k < naliases; k++) taken[2 * nt] = aliases[k].address, taken[2 * nt++ + 1] = aliases[k].address + PAGE;
-        for (unsigned a = 0; a < nt; a++)  /* sorted by start */
-            for (unsigned b = a + 1; b < nt; b++)
-                if (taken[2 * b] < taken[2 * a]) {
-                    uint64_t t0 = taken[2 * a], t1 = taken[2 * a + 1];
-                    taken[2 * a] = taken[2 * b], taken[2 * a + 1] = taken[2 * b + 1];
-                    taken[2 * b] = t0, taken[2 * b + 1] = t1;
-                }
-        uint64_t at = lo;
-        for (unsigned k = 0; k <= nt && at < hi; k++) {
-            uint64_t end = k < nt ? (taken[2 * k] < hi ? taken[2 * k] : hi) : hi;
-            /* libdrm keeps separate VA managers below and above 4 GiB: no reservation crosses the boundary */
-            const uint64_t four_gib = 1ull << 32;
-            int split = 0;
-            if (at < four_gib && end > four_gib) {
-                end = four_gib;
-                split = 1;
+        for (unsigned k = 0; k < naliases; k++) {
+            const uint64_t a = canonical(aliases[k].address);
+            taken[2 * nt] = a, taken[2 * nt++ + 1] = a + PAGE;
+        }
+        taken[2 * nt] = code.address, taken[2 * nt++ + 1] = code.address + code.size;
+        taken[2 * nt] = cmd.address, taken[2 * nt++ + 1] = cmd.address + cmd.size;
+        /* sorted by start */
+        for (unsigned a = 1; a < nt; a++)
+            for (unsigned b = a; b > 0 && taken[2 * b] < taken[2 * (b - 1)]; b--) {
+                uint64_t t0 = taken[2 * b], t1 = taken[2 * b + 1];
+                taken[2 * b] = taken[2 * (b - 1)], taken[2 * b + 1] = taken[2 * (b - 1) + 1];
+                taken[2 * (b - 1)] = t0, taken[2 * (b - 1) + 1] = t1;
             }
-            if (end > at) {
-                /* straight to the kernel: libdrm's allocator only tracks VAs for its own allocations, and this process
-                 * makes none in the low range (code and commands go to the high half) */
-                /* in pieces of at most 256 MiB */
-                for (uint64_t p = at; p < end; p += 256ull << 20) {
-                    const uint64_t n = end - p < (256ull << 20) ? end - p : (256ull << 20);
-                    const int m = amdgpu_bo_va_op_raw(dev, NULL, 0, n, p, AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_MAP);
-                    if (m) {
-                        fprintf(stderr, "cannot map PRT %#llx..%#llx: %d\n", (unsigned long long)p,
-                                (unsigned long long)(p + n), m);
-                        return 3;
+        for (unsigned w = 0; w < nwindows; w++) {
+            /* inside the VA range the kernel gives its half */
+            const int high = prt_lo[w] >> 63;
+            const uint64_t min = high ? dev_info.high_va_offset : dev_info.virtual_address_offset;
+            const uint64_t max = high ? dev_info.high_va_max : dev_info.virtual_address_max;
+            const uint64_t from = prt_lo[w] > min ? prt_lo[w] : min, to = prt_hi[w] < max ? prt_hi[w] : max;
+            if (to <= from) continue;
+            const uint64_t lo = (from + PAGE - 1) & ~(uint64_t)(PAGE - 1), hi = to & ~(uint64_t)(PAGE - 1);
+            uint64_t at = lo;
+            for (unsigned k = 0; k <= nt && at < hi; k++) {
+                if (k < nt && taken[2 * k + 1] <= at) continue;
+                uint64_t end = k < nt ? (taken[2 * k] < hi ? taken[2 * k] : hi) : hi;
+                /* libdrm keeps separate VA managers below and above 4 GiB: no reservation crosses the boundary */
+                const uint64_t four_gib = 1ull << 32;
+                int split = 0;
+                if (at < four_gib && end > four_gib) {
+                    end = four_gib;
+                    split = 1;
+                }
+                if (end > at) {
+                    /* straight to the kernel, in pieces of at most 256 MiB: libdrm's allocator only tracks its own VAs */
+                    for (uint64_t p = at; p < end; p += 256ull << 20) {
+                        const uint64_t n = end - p < (256ull << 20) ? end - p : (256ull << 20);
+                        const int m = amdgpu_bo_va_op_raw(dev, NULL, 0, n, p, AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_MAP);
+                        if (m) {
+                            fprintf(stderr, "cannot map PRT %#llx..%#llx: %d\n", (unsigned long long)p,
+                                    (unsigned long long)(p + n), m);
+                            return 3;
+                        }
                     }
+                    nprt++;
                 }
-                nprt++;
+                if (split) {  /* the rest of this gap, from 4 GiB, on the next pass */
+                    at = end;
+                    k--;
+                    continue;
+                }
+                if (k < nt && taken[2 * k + 1] > at) at = taken[2 * k + 1];
             }
-            if (split) {  /* the rest of this gap, from 4 GiB, on the next pass */
-                at = end;
-                k--;
-                continue;
-            }
-            if (k < nt && taken[2 * k + 1] > at) at = taken[2 * k + 1];
         }
         free(taken);
     }

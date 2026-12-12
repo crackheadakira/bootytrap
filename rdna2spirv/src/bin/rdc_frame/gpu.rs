@@ -64,7 +64,7 @@ pub struct Gpu {
     pool: vk::CommandPool,
     memory: vk::PhysicalDeviceMemoryProperties,
     pub name: String,
-    /// With raw addresses: [lo, hi) to cover around the pages with unbound sparse buffers, whose pages RADV maps as
+    /// [lo, hi) (GPU addresses) to cover around the pages with unbound sparse buffers, whose pages RADV maps as
     /// PRT (reads 0, writes dropped), so a stray access cannot fault (rdc_frame synth: on RDNA2 a fault stalls the
     /// wave, the ring times out, and a failed ring reset ends in a full GPU reset)
     pub prt: std::cell::Cell<Option<(u64, u64)>>,
@@ -281,10 +281,12 @@ impl Gpu {
             }
             // the gaps between the chunks in the PRT range: unbound sparse buffers, at most 1 GiB each, chunk-aligned
             let mut prt_buffers = 0usize;
-            if let (true, Some((lo, hi))) = (raw_addresses, self.prt.get()) {
+            if let Some((lo, hi)) = self.prt.get() {
+                // on the chunks' grid: raw addresses from 0, else from the heap base (rdc_frame replay's jobs)
+                let origin = if raw_addresses { 0 } else { heap % chunk_size };
                 let (lo, hi) = (
-                    lo.div_ceil(chunk_size) * chunk_size,
-                    hi / chunk_size * chunk_size,
+                    origin + (lo - origin).div_ceil(chunk_size) * chunk_size,
+                    origin + (hi - origin) / chunk_size * chunk_size,
                 );
                 let mut at = lo;
                 let taken: Vec<u64> = chunks.keys().copied().collect();

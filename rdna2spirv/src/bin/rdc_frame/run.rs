@@ -1091,6 +1091,13 @@ fn compare_on_gpu(
             )
         })
         .collect();
+    // the PRT window as GPU addresses, and 1 GiB below console 0 (an address the translation computes under the
+    // console's memory, as dispatch_oracle's GPU_BELOW)
+    let (lo, hi) = prt_window(heap, page_set.iter().copied());
+    dev.prt.set(Some((
+        heap.wrapping_add(lo).saturating_sub(1 << 30),
+        heap.checked_add(hi).unwrap_or(0xffff_ffff_ffff_0000),
+    )));
     let t0 = std::time::Instant::now();
     let (out, image_out) = dev.dispatch(
         spirv,
@@ -1729,6 +1736,14 @@ fn compare_with_console(
         job += &format!("page {:x}\n", p.wrapping_sub(heap));
         blob.extend_from_slice(bytes);
     }
+    // PRT around the console VAs and around both 48-bit alias forms of the same range (hw_replay_drm clamps each to
+    // its half's VA range)
+    let (lo, hi) = prt_window(heap, pages.keys().copied());
+    let low48 = |va: u64| heap.wrapping_add(va) & 0x0000_ffff_ffff_ffff;
+    let top48 = |va: u64| heap.checked_add(va).map_or(1 << 48, |a| a & 0x0000_ffff_ffff_ffff);
+    job += &format!("prt {lo:x} {hi:x}\n");
+    job += &format!("prt {:x} {:x}\n", low48(lo), top48(hi));
+    job += &format!("prt {:x} {:x}\n", low48(lo) & !(1u64 << 46), top48(hi) & !(1u64 << 46));
     std::fs::write(dir.join("job.txt"), job).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("pages.bin"), &blob).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("code.bin"), &code).map_err(|e| e.to_string())?;
@@ -1779,6 +1794,10 @@ fn compare_with_console(
         .and_then(|v| v.parse::<f64>().ok())
     {
         println!("  GPU time console {us:.1} us");
+    }
+    // RDC_ORACLE_MAP_DRY=1: hw_replay_drm mapped everything and submitted nothing
+    if std::env::var("RDC_ORACLE_MAP_DRY").is_ok_and(|v| v == "1") {
+        return Err(format!("map dry run: {}", String::from_utf8_lossy(&run.stdout).trim()));
     }
     let out = std::fs::read(dir.join("pages_out.bin")).map_err(|e| e.to_string())?;
     // RDC_ORACLE_KEEP=1: the job folder stays (to run hw_replay_drm on it by hand)
@@ -1934,6 +1953,15 @@ fn descriptor_backing_pages(
         }
     }
     pages
+}
+
+// The PRT window around a replay job, in console VAs: from 4 MiB (as rdc_frame synth) to 1 GiB past its highest page,
+// on a 1 GiB grid. Every unmapped address in it reads 0 and drops writes on both sides, so a stray access (a ray down a
+// BVH branch the interpreter never took) cannot fault: on RDNA2 a fault ends in a full GPU reset.
+fn prt_window(heap: u64, pages: impl Iterator<Item = u64>) -> (u64, u64) {
+    const GIB: u64 = 1 << 30;
+    let top = pages.map(|p| p.wrapping_sub(heap)).filter(|&va| va < 1 << 47).max().unwrap_or(0);
+    (0x40_0000, (top + 65536).div_ceil(GIB) * GIB + GIB)
 }
 
 // a V#'s buffer: (console VA, bytes) from base, stride and num_records, None when the words are not a plausible
