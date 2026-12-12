@@ -125,7 +125,7 @@ inline std::optional<VulkanQueue::Deferred> VulkanQueue::run(Deferred& op) {
             submit_timeline::t_reason = reason;
         }
     } timeline_call;
-    if (submit_timeline::on()) {
+    if (submit_timeline::collect()) {
         submit_timeline::t_call_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                          op.held_at.time_since_epoch()).count();
         submit_timeline::t_reason = op.hold_reason;

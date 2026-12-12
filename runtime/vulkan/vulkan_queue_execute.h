@@ -155,7 +155,7 @@ inline void order_trace(const void* queue, std::span<const CommandList* const> l
 inline ReplayResult VulkanQueue::execute(std::span<const CommandList* const> lists, const PinFn& pin,
                                          const std::shared_ptr<const CommandList>* owners) {
     order_trace(this, lists);
-    if (submit_timeline::on()) {
+    if (submit_timeline::collect()) {
         submit_timeline::t_call_ns = submit_timeline::now_ns();
         submit_timeline::t_reason = submit_timeline::none;
     }
@@ -889,7 +889,7 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     for (const CommandList* list : lists)
         for (const Command& command : list->commands())
             if (const auto* write = std::get_if<LabelWrite>(&command)) label_writes_.push_back(*write);
-    if (submit_timeline::on()) {
+    if (submit_timeline::collect()) {
         slot->tl_call = submit_timeline::t_call_ns ? submit_timeline::t_call_ns : record_ns;
         slot->tl_record = record_ns;
         slot->tl_submit = submit_timeline::now_ns();

@@ -14,6 +14,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "diag/gpu_idle.h"
 #include "os/wide.h"
 
 namespace bootytrap::stats {
@@ -117,7 +118,11 @@ inline std::atomic<std::int64_t> submit_ns{0};
 inline std::atomic<std::uint32_t> submit_thread{0};
 struct SubmitTimer {
     std::int64_t start = now_ns();
-    ~SubmitTimer() { submit_ns.fetch_add(now_ns() - start, std::memory_order_relaxed); }
+    ~SubmitTimer() {
+        const std::int64_t end = now_ns();
+        submit_ns.fetch_add(end - start, std::memory_order_relaxed);
+        if (gpu_idle::on()) gpu_idle::ecl(start, end);  // the idle causes' "ours" (diag/gpu_idle.h)
+    }
 };
 
 // Pipelines (d3d12_vulkan_device.cpp): pipeline state objects alive, the compute ones the last sweep saw described and

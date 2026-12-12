@@ -1,6 +1,7 @@
 // VulkanQueue diagnostics: the run report, GPU timing and the dispatch probe and capture switches.
 #pragma once
 
+#include "diag/gpu_idle.h"
 #include "vulkan/vulkan_queue.h"
 #include "vulkan/host_time_domain.h"
 #include "core/log.h"
@@ -244,7 +245,8 @@ inline bool VulkanQueue::capture_dispatch(const Dispatch& d, int k) {
 inline bool VulkanQueue::gpu_time_on() {
     static const bool on = [] {
         const std::string& v = sw::get(sw::GPU_TIME);
-        return v.starts_with('1') || v == "draws" || v == "timeline";
+        // the performance overlay's GPU idle causes need each command buffer's GPU start and end too (gpu_idle.h)
+        return v.starts_with('1') || v == "draws" || v == "timeline" || sw::get(sw::PERF_OVERLAY);
     }();
     return on;
 }
@@ -282,6 +284,17 @@ inline void VulkanQueue::read_timing(CommandSlot& slot) {
                  (long long)slot.tl_call, (long long)slot.tl_record, (long long)slot.tl_submit, unsigned(slot.tl_reason),
                  unsigned(slot.tl_lists), (unsigned long long)t[0], (unsigned long long)t[1]);
     }
+    if (gpu_idle::on()) {
+        const std::int64_t now = submit_timeline::now_ns();
+        if (context_.calibrated_timestamps && gpu_idle::calibration_due(now)) {
+            VkCalibratedTimestampInfoKHR domain{VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR};
+            domain.timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
+            std::uint64_t ticks = 0, deviation = 0;
+            if (context_.calibrated_timestamps(context_.device(), 1, &domain, &ticks, &deviation) == VK_SUCCESS)
+                gpu_idle::calibrate(ticks, submit_timeline::now_ns(), context_.timestamp_period());
+        }
+        gpu_idle::command_buffer(t[0], t[1], slot.tl_call, slot.tl_record, slot.tl_submit, slot.tl_reason);
+    }
     static auto& busy = stats::named("gpu.command_buffer_us");
     static auto& count = stats::named("gpu.command_buffers");
     const double us = double(t[1] - t[0]) * context_.timestamp_period() / 1000.0;
@@ -301,7 +314,7 @@ inline void VulkanQueue::read_timing(CommandSlot& slot) {
     }
     // BOOTYTRAP_GPU_TIME_LOG_MS (default 50): command buffers that ran at least this long on the GPU, with their lists
     static const double log_ms = sw::get(sw::GPU_TIME_LOG_MS);
-    if (us / 1000.0 < log_ms) return;
+    if (us / 1000.0 < log_ms || !sw::is_set(sw::GPU_TIME)) return;
     std::vector<std::string> slowest;
     if (!ticks.empty()) slowest = gpu_markers::slowest_commands(bt, ticks, context_.timestamp_period(), 12);
     BT_INFO("gpu time", "queue %p command buffer ran %.1f ms on the GPU: %s\n", static_cast<const void*>(this),
