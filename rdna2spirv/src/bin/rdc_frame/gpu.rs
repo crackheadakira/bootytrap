@@ -68,6 +68,9 @@ pub struct Gpu {
     /// PRT (reads 0, writes dropped), so a stray access cannot fault (rdc_frame synth: on RDNA2 a fault stalls the
     /// wave, the ring times out, and a failed ring reset ends in a full GPU reset)
     pub prt: std::cell::Cell<Option<(u64, u64)>>,
+    /// The last dispatch's GPU time in microseconds, from timestamps around it (rdc_frame synth's timing)
+    pub last_us: std::cell::Cell<Option<f64>>,
+    timestamp_ns: f32,
 }
 
 fn check<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
@@ -170,6 +173,7 @@ impl Gpu {
             "vkCreateCommandPool",
         )?;
         let memory = unsafe { instance.get_physical_device_memory_properties(pdev) };
+        let timestamp_ns = unsafe { instance.get_physical_device_properties(pdev) }.limits.timestamp_period;
         Ok(Gpu {
             _entry: entry,
             instance,
@@ -181,6 +185,8 @@ impl Gpu {
             memory,
             name,
             prt: std::cell::Cell::new(None),
+            last_us: std::cell::Cell::new(None),
+            timestamp_ns,
         })
     }
 
@@ -237,6 +243,7 @@ impl Gpu {
             chunks.entry(base).or_default().push((p, va));
         }
         let mut cleanup: Vec<Box<dyn FnOnce(&ash::Device)>> = Vec::new();
+        let mut timing: Option<vk::QueryPool> = None;
         let result = (|| -> Result<(BTreeMap<u64, Vec<u8>>, Vec<(u64, Vec<u8>)>), String> {
             let mut buffers: BTreeMap<u64, vk::Buffer> = BTreeMap::new();
             let mut binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)> = Vec::new();
@@ -574,7 +581,20 @@ impl Gpu {
                 words.resize(64, 0);
                 let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                let stamps = check(
+                    d.create_query_pool(
+                        &vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2),
+                        None,
+                    ),
+                    "timestamps",
+                )?;
+                cleanup.push(Box::new(move |d| unsafe { d.destroy_query_pool(stamps, None) }));
+                d.cmd_reset_query_pool(cb, stamps, 0, 2);
+                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::ALL_COMMANDS, stamps, 0);
                 d.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
+                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::ALL_COMMANDS, stamps, 1);
+                self.last_us.set(None);
+                timing = Some(stamps);
                 d.cmd_pipeline_barrier(
                     cb,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -645,6 +665,16 @@ impl Gpu {
                     d.wait_for_fences(&[fence], true, 10_000_000_000),
                     "dispatch wait (device lost or hang?)",
                 )?;
+                if let Some(stamps) = timing {
+                    let mut t = [0u64; 2];
+                    if d
+                        .get_query_pool_results(stamps, 0, &mut t, vk::QueryResultFlags::TYPE_64)
+                        .is_ok()
+                        && t[1] >= t[0]
+                    {
+                        self.last_us.set(Some((t[1] - t[0]) as f64 * f64::from(self.timestamp_ns) / 1e3));
+                    }
+                }
             }
             let mut out = BTreeMap::new();
             for &p in pages.keys() {

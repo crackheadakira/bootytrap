@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -396,6 +397,8 @@ int main(int argc, char **argv) {
     request.resources = list;
     request.number_of_ibs = 1;
     request.ibs = &ib;
+    struct timespec t_submit, t_done;
+    clock_gettime(CLOCK_MONOTONIC, &t_submit);
     if (amdgpu_cs_submit(context, 0, &request, 1)) { fprintf(stderr, "amdgpu_cs_submit failed\n"); return 3; }
     struct amdgpu_cs_fence fence = {0};
     fence.context = context;
@@ -411,6 +414,7 @@ int main(int argc, char **argv) {
     }
     uint32_t expired = 0;
     const int waited = amdgpu_cs_query_fence_status(&fence, timeout_ms * 1000000ull, 0, &expired);
+    clock_gettime(CLOCK_MONOTONIC, &t_done);
     if (waited || !expired) {
         fprintf(stderr, "the dispatch did not finish within %llu ms (wait returned %d)\n",
                 (unsigned long long)timeout_ms, waited);
@@ -422,7 +426,21 @@ int main(int argc, char **argv) {
     if (!out) { perror(path); return 3; }
     for (unsigned k = 0; k < npages; k++) fwrite((char *)runs[run_of[k]].cpu + run_offset[k], 1, PAGE, out);
     fclose(out);
-    printf("ok %u pages in %u runs\n", npages, nruns);
+    /* The time: the same IB again on the same input (the pages restored; the first submit's kernel work, the page
+     * tables of every mapping, is done by then), submit to fence. The dispatch alone is in the IB, so this is its GPU
+     * time plus the kernel's submit (tens of us). The first run's results are already written above. */
+    double gpu_us = -1;
+    for (unsigned k = 0; k < npages; k++) memcpy((char *)runs[run_of[k]].cpu + run_offset[k], page_data + (size_t)k * PAGE, PAGE);
+    clock_gettime(CLOCK_MONOTONIC, &t_submit);
+    if (!amdgpu_cs_submit(context, 0, &request, 1)) {
+        fence.fence = request.seq_no;
+        expired = 0;
+        if (!amdgpu_cs_query_fence_status(&fence, timeout_ms * 1000000ull, 0, &expired) && expired) {
+            clock_gettime(CLOCK_MONOTONIC, &t_done);
+            gpu_us = (double)(t_done.tv_sec - t_submit.tv_sec) * 1e6 + (double)(t_done.tv_nsec - t_submit.tv_nsec) / 1e3;
+        }
+    }
+    printf("ok %u pages in %u runs gpu_us %.1f\n", npages, nruns, gpu_us);
     amdgpu_bo_list_destroy(list);
     amdgpu_cs_ctx_free(context);
     amdgpu_va_manager_deinit(replay_va);

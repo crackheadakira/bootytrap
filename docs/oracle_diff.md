@@ -136,12 +136,19 @@ gcc -O1 tools/hw_oracle/hw_replay_drm.c -o hw_replay_drm $(pkg-config --cflags -
 # the index with table_slots (metadata only, ~2 min for FSPX; the game's shaders are not touched)
 rdna2spirv/target/release/rdna2spirv2 <work>/shaders/fspx/disasm --out <scratch>/fspx --index-only
 
-export VK_ICD_FILENAMES=<work>/radv/install/share/vulkan/icd.d/radeon_icd.x86_64.json RADV_DEBUG=nofmask
+export VK_ICD_FILENAMES=<work>/radv/mesa-26.2.7/build/src/amd/vulkan/radeon_devenv_icd.x86_64.json RADV_DEBUG=nofmask
 export RDC_ORACLE_BIN=<path>/hw_replay_drm RDC_ORACLE_TIMEOUT_MS=5000
 rdna2spirv/target/release/rdc_frame synth <work>/shaders <fspx hash> --index <scratch>/fspx/index.json --seeds 4
 ```
 
-- The patched RADV is required: the translated side places its buffers at exact low VAs (capture-replay addresses,
+- Timing (12-12): each seed also prints `GPU time console X us, translated Y us`. Ours is timestamps around the
+  dispatch; the console's is a second submit of the same IB on the restored input, submit to fence, so it carries a
+  floor of about 150 us (kernel submit and fence wakeup): compare shaders that take milliseconds. Both sides do the
+  same work, so the ratio holds, though synthesized inputs are not the game's. `RDC_SYNTH_STEPS` raises the gate's
+  300k step limit for serial shaders (the 20 s wall limit stays); a shader whose loops follow memory (DefragHeap)
+  can run unbounded on random data and needs captured inputs.
+- The build-tree RADV is required, not the installed one (12-05, before the low-VA patch: the translated side then
+  fails with ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS at 0x40000000). The patched RADV is required: the translated side places its buffers at exact low VAs (capture-replay addresses,
   `patches/mesa/bootytrap-capture-replay-low-va.patch`) and reads raw descriptors.
 - Options: `--seeds N` (default 4), `--seed S` (first seed, default 1), `--groups G` (workgroups, default 2),
   `--dry` (the CPU gate only, nothing submitted to the GPU), `--index` (the index with `table_slots`).

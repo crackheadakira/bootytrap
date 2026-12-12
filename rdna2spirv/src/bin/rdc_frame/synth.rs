@@ -581,6 +581,7 @@ pub fn synth(args: &[String]) -> Result<(), String> {
         let t_seed = std::time::Instant::now();
         let faults_before = if dry { 0 } else { faults(me) };
         let mut console_pid = 0u32;
+        let mut console_us: Option<f64> = None;
         let (env, sgprs) = environment(meta, user_sgprs, seed)?;
         let before = env.pages.clone();
         let mut push = vec![0u32; 64];
@@ -677,6 +678,12 @@ pub fn synth(args: &[String]) -> Result<(), String> {
                 );
                 continue;
             }
+            // hw_replay_drm's "gpu_us": submit to fence of the IB that holds the dispatch alone
+            console_us = String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .skip_while(|w| *w != "gpu_us")
+                .nth(1)
+                .and_then(|v| v.parse::<f64>().ok());
             let bytes = std::fs::read(dir.join("pages_out.bin")).map_err(|e| e.to_string())?;
             let _ = std::fs::remove_dir_all(&dir);
             before
@@ -751,6 +758,11 @@ pub fn synth(args: &[String]) -> Result<(), String> {
                 env.region(va)
             ),
         }
+        // the same work on both sides (one memory, one dispatch size): their GPU times compare
+        #[cfg(feature = "gpu")]
+        if let (Some(c), Some(t)) = (console_us, dev.last_us.get()) {
+            println!("seed {seed}: GPU time console {c:.1} us, translated {t:.1} us ({:.2}x)", t / c.max(0.001));
+        }
     }
     println!("{name}: {matched} of {seeds} seeds match");
     Ok(())
@@ -781,7 +793,9 @@ fn gate(
         cfg.push[..40].copy_from_slice(&push[..40]);
         cfg.shared_memory = Some(mem.clone());
         cfg.log_reads = true;
-        cfg.max_steps = 300_000; // every passing shader of the 12-05 timing set needed far less; runaway loops stop fast
+        // every passing shader of the 12-05 timing set needed far less; runaway loops stop fast. RDC_SYNTH_STEPS raises it
+        // for a serial shader (one workgroup looping), which the gate must still finish before anything is submitted
+        cfg.max_steps = std::env::var("RDC_SYNTH_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(300_000);
         let p = pages.clone();
         cfg.pager = Some(Box::new(move |a: u64| {
             p.get(&(a & !(PAGE - 1))).map(|b| {
