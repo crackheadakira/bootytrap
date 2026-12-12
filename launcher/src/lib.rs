@@ -1,6 +1,10 @@
 //! Build operations shared by the terminal and GTK launcher.
 
+pub mod launch;
+pub mod preflight;
+pub mod radv;
 mod shaders;
+pub mod switches;
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -71,6 +75,9 @@ pub struct Config {
     pub build_dir: Option<PathBuf>,
     pub jobs: NonZeroUsize,
     pub profile: ShaderProfile,
+    /// The runtime's settings file, when not its default location (BOOTYTRAP_SETTINGS at launch).
+    #[serde(default)]
+    pub settings: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -82,6 +89,7 @@ impl Default for Config {
             build_dir: None,
             jobs: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
             profile: ShaderProfile::Auto,
+            settings: None,
         }
     }
 }
@@ -161,6 +169,18 @@ impl Config {
             work: self.work.clone().ok_or_else(|| missing("--work"))?,
             jobs: self.jobs,
             profile: self.profile,
+        })
+    }
+
+    /// A launch of the native runtime with this configuration's game and work folders.
+    pub fn launch(&self, session: String) -> io::Result<launch::Launch> {
+        let shaders = self.shaders()?;
+        Ok(launch::Launch {
+            runtime: launch::runtime_binary(&self.runtime().build_dir),
+            game: shaders.game,
+            work: shaders.work,
+            settings: self.settings.clone(),
+            session,
         })
     }
 
@@ -249,7 +269,7 @@ pub fn build_shaders(build: &ShaderBuild, mut emit: impl FnMut(Event)) -> io::Re
     shaders::build(build, &mut emit)
 }
 
-fn forward(
+pub(crate) fn forward(
     reader: impl Read + Send + 'static,
     stderr: bool,
     tx: mpsc::SyncSender<io::Result<Event>>,
@@ -276,7 +296,7 @@ fn forward(
     });
 }
 
-fn run(command: &mut Command, emit: &mut (impl FnMut(Event) + ?Sized)) -> io::Result<()> {
+pub(crate) fn run(command: &mut Command, emit: &mut (impl FnMut(Event) + ?Sized)) -> io::Result<()> {
     let program = command.get_program().to_owned();
     let args = command.get_args().map(OsStr::to_owned).collect();
 
