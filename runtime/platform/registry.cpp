@@ -184,9 +184,9 @@ extern "C" uint64_t rt_unimplemented(const char* what, const CallInfo* info) {
 
     if (policy == UnimplementedPolicy::Stop) {
         BT_INFO("STOP", "unimplemented import %s called\n"
-                     "[rt]   caller   %s\n"
-                     "[rt]   rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx\n"
-                     "[rt]   return class: %s (BOOTYTRAP_UNIMPLEMENTED=fail returns %s)\n",
+                     "[STOP]   caller   %s\n"
+                     "[STOP]   rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx\n"
+                     "[STOP]   return class: %s (BOOTYTRAP_UNIMPLEMENTED=fail returns %s)\n",
                      what, describe_address(info->ret).c_str(), static_cast<unsigned long long>(info->rcx),
                      static_cast<unsigned long long>(info->rdx), static_cast<unsigned long long>(info->r8),
                      static_cast<unsigned long long>(info->r9), cls == ReturnClass::HResult ? "hresult" : "other",

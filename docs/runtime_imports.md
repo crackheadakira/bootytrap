@@ -467,7 +467,7 @@ on the executable, the rest is not:
 `XLauncherImpl` (`runtime/platform/xgameruntime_offline.cpp`), from the same layout, also **not measured**:
 - **`XGameEventWrite`** succeeds; the events are dropped. The first one's name is logged, and
   `BOOTYTRAP_LOG_GAME_EVENTS=1` logs each with its dimensions and measurements.
-- **Dialogs:** a message dialog's title, text and buttons go to the log (`[rt] game dialog:`), and it completes at
+- **Dialogs:** a message dialog's title, text and buttons go to the log (`[game dialog]`), and it completes at
   once with its default button; an error dialog's HRESULT and context are logged and it is dismissed. So an error
   the game would show on screen at boot is readable in the log. Every other UI (profile cards, pickers, text entry,
   web authentication, invites, state share) fails before starting (`E_FAIL`); the docs' unnamed slots and the
@@ -652,7 +652,7 @@ end to end with a synthetic bundled DLL importing `xmem.dll!XMemAlloc` and `XMem
 - Because the shims own the module, a title's `LoadLibrary("winhttp.dll")` gets a pseudo-handle too, and a WinHTTP
   function outside these 16 resolves to `NULL` (logged), never to the host.
 
-Each refused server is logged once (`[rt] winhttp: offline, refused <host>:<port>`), which records what a title
+Each refused server is logged once (`[winhttp] offline, refused <host>:<port>`), which records what a title
 tried to reach. `runtime/test/winhttp_offline_test.cpp` (ctest `winhttp_offline`) covers the synchronous and
 asynchronous paths with `.invalid` names; it opens no connection.
 

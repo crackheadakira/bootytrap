@@ -22,7 +22,7 @@
 //     WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING once per handle, last, after WinHttpCloseHandle and any callback still
 //     running for it.
 //   - WinHttpCrackUrl only parses a string, so it is the host's.
-// Each refused server is logged once ("[rt] winhttp: offline, refused <host>:<port>"), which says what a title tried
+// Each refused server is logged once ("[winhttp] offline, refused <host>:<port>"), which says what a title tried
 // to reach. Only images mapped by the loader see these: they are bound through the registry, the runtime's own code
 // calls the host directly.
 #include <windows.h>
@@ -167,7 +167,7 @@ void log_refused(const Handle* request) {
     static auto* mutex = new std::mutex;
     const std::wstring server = server_of(request);
     std::lock_guard lock(*mutex);
-    if (logged->insert(server).second) std::fwprintf(stderr, L"[rt] winhttp: offline, refused %ls\n", server.c_str());
+    if (logged->insert(server).second) std::fwprintf(stderr, L"[winhttp] offline, refused %ls\n", server.c_str());
 }
 
 void CALLBACK send_failed(PTP_CALLBACK_INSTANCE, void* context) {

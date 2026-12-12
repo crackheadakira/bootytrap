@@ -89,7 +89,7 @@ void report_table_overrun(std::uintptr_t address) {
     const auto put = [&](const char* text) {
         while (*text && n < static_cast<int>(sizeof(line)) - 1) line[n++] = *text++;
     };
-    put("[rt] d3d12_xs: ");
+    put("[d3d12_xs] ");
     put(child_kind_name<K>());
     put(" slot ");
     while (d > 0 && n < static_cast<int>(sizeof(line)) - 1) line[n++] = digits[--d];
@@ -142,7 +142,7 @@ HRESULT xs_get_frame_statistics(std::uint64_t token, std::uint32_t types, UINT* 
     if (types & ~(kEvent | kPresent | kDisplay)) {
         const std::string key = "GetFrameStatisticsX types never produced: 0x" +
                                 [&] { char t[16]; std::snprintf(t, sizeof(t), "%x", types & ~(kEvent | kPresent | kDisplay)); return std::string(t); }();
-        const std::string line = "[rt] d3d12_xs: " + key + " (no render, input, interval or power-scaling timing here)";
+        const std::string line = "[d3d12_xs] " + key + " (no render, input, interval or power-scaling timing here)";
         if (bootytrap::errors::note("d3d12_xs", key, line.c_str())) BT_INFO("d3d12_xs", "%s\n", line.c_str() + 15);
     }
     std::uint32_t mask = 0;

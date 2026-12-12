@@ -178,7 +178,7 @@ void bvh_log(const char* format, ...) {
     va_start(args, format);
     std::vsnprintf(text, sizeof(text), format, args);
     va_end(args);
-    std::fprintf(stderr, "[rt] bvh overlap: %s\n", text);
+    std::fprintf(stderr, "[bvh overlap] %s\n", text);
 }
 
 void RT_CALLBACK bvh_prebuild(void* self, const BvhInputs* in, const void* stream, BvhPrebuild* out) {
@@ -285,7 +285,7 @@ void install_bvh_overlap_hooks(std::uint8_t* base) {
             ++hooked;
         }
     }
-    std::fprintf(stderr, "[rt] bvh overlap: %d XboxBvhBuilder imports wrapped\n", hooked);
+    std::fprintf(stderr, "[bvh overlap] %d XboxBvhBuilder imports wrapped\n", hooked);
 }
 
 void* wrap_api(const GUID& class_id, void* inner) {

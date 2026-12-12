@@ -1,6 +1,6 @@
 #pragma once
 
-// The runtime's log: one line per call on stderr, "<seconds since start> [rt] <tag>: <message>".
+// The runtime's log: one line per call on stderr, "<seconds since start> [<tag>] <message>".
 //
 // BT_ERROR / BT_WARN / BT_INFO / BT_DEBUG (tag, format, ...) log at their level. BOOTYTRAP_LOG_LEVEL (CMake: error,
 // warn, info or debug; default debug) sets the lowest level compiled in: calls below it are discarded by `if constexpr`,
@@ -168,7 +168,7 @@ __attribute__((format(printf, 3, 4)))
 #endif
 inline void write_at(Level level, const char* tag, const char* format, ...) {
     char line[2048];
-    int n = std::snprintf(line, sizeof(line), "%9.3f [rt] %s: ", seconds(), tag);
+    int n = std::snprintf(line, sizeof(line), "%9.3f [%s] ", seconds(), tag);
     if (n < 0) return;
     va_list args;
     va_start(args, format);
@@ -197,7 +197,7 @@ namespace bootytrap::log {
 // the run's error counts (a refusal or approximation the summary should show), and the line goes to errors.log.
 inline void once(const char* tag, const std::string& key, const std::string& line, bool counted = false) {
     if (counted) {
-        if (errors::note(tag, key, ("[rt] " + std::string(tag) + ": " + line).c_str()))
+        if (errors::note(tag, key, ("[" + std::string(tag) + "] " + line).c_str()))
             if (compiled(Level::info) && enabled(Level::info)) write_at(Level::info, tag, "%s\n", line.c_str());
         return;
     }

@@ -971,9 +971,9 @@ void note_unforwarded(unsigned slot, const char* why, std::uint64_t a1 = 0, std:
                       std::uint64_t a4 = 0) {
     char key[96], line[320];
     std::snprintf(key, sizeof(key), "list slot %u (%s) not forwarded", slot, list_slot_name(slot));
-    std::snprintf(line, sizeof(line), "[rt] console list: %s: %s; first args 0x%llx 0x%llx 0x%llx 0x%llx", key, why,
+    std::snprintf(line, sizeof(line), "[console list] %s: %s; first args 0x%llx 0x%llx 0x%llx 0x%llx", key, why,
                   (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)a4);
-    if (bootytrap::errors::note("console list", key, line)) BT_INFO("console list", "%s\n", line + 19);  // without its "[rt] console list: "
+    if (bootytrap::errors::note("console list", key, line)) BT_INFO("console list", "%s\n", line + std::strlen("[console list] "));  // without its "[console list] "
 }
 
 // A pipeline drawn under SetPixelShaderDepthForceZOrderX(TRUE): its pixel shader's own Z-order directive (late Z,
@@ -989,7 +989,7 @@ void note_force_z_order(Probe* self) {
     if (!d3d12::pipeline_pixel_side_effects(self->pipeline)) return;
     const std::string origin = pipeline_origin(self->pipeline);
     const std::string key = "ForceOrder TRUE draws with " + origin.substr(0, origin.find(" | "));
-    const std::string line = "[rt] console list: " + key + " (a pixel shader with side effects; its Z order is not applied)";
+    const std::string line = "[console list] " + key + " (a pixel shader with side effects; its Z order is not applied)";
     if (bootytrap::errors::note("console list", key, line.c_str())) BT_INFO("console list", "%s\n", line.c_str() + 19);
 }
 

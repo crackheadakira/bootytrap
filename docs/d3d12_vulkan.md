@@ -1008,7 +1008,7 @@ the game's present entry point (`PresentX`; the DXGI factory/swapchain and the p
     pixel shaders run exact there. NVIDIA lists every stage but only size 32, so a native wave64 shader cannot get 64
     there. Vertex and geometry stages are in neither list.
   - **A size the device cannot give** is logged once per stage with the first shader's name (and again at 10, 100,
-    1000 shaders of that stage): `[rt] d3d12: <name> (<stage>) is a 64-wide shader but this device cannot require that
+    1000 shaders of that stage): `[d3d12] <name> (<stage>) is a 64-wide shader but this device cannot require that
     subgroup size ...`. For compute and mesh the fix is the translator's `--wave64-emulate` (the launcher
     keeps it in `spirv/wave64_emulate.txt`); a wave64 vertex, geometry or pixel shader has no emulation yet
     (the ~10,000 wave64 pixel shaders are the open case on NVIDIA, SHADER-10).
@@ -1410,7 +1410,7 @@ and any validation error fails them.
   desktop never shows the swapchain, so the test prints the pixel, does not assert it and says why. Under Wine's macOS driver it can't: `GetPixel` on the screen DC returns `CLR_INVALID` even
   for a pixel GDI painted itself, and the window's own DC holds Wine's GDI surface (white), not the image
   presented through the Metal layer. There the capture checks are what confirms the colour.
-  - The injected failures below make the runtime log `[rt] d3d12: present failed` three times (VkResult
+  - The injected failures below make the runtime log `[d3d12] present failed` three times (VkResult
     -1000001004 twice, then -1, `VK_ERROR_OUT_OF_HOST_MEMORY`). The test announces them on stderr first; they
     are expected and are not out-of-date presents from the driver (the closing line counts those).
   - The device and the presenter get their Vulkan functions through a driver double in the test. It forwards to
@@ -1528,11 +1528,11 @@ The runtime allocates image keys from `0x100000000` (4 GiB) in 256-byte steps, a
   (`runtime/vulkan/vulkan_memory.h`) calls it Resizable BAR when such a type sits in a device-local heap larger than
   256 MiB. Without Resizable BAR that type lives in a window of 256 MiB or less (214 MiB on an RTX 3090) that every
   upload buffer would share, so they stay in system memory. If VRAM is full, the allocation falls back to system
-  memory. The device logs which one it uses (`[rt] d3d12: upload heaps in ...`), and `BOOTYTRAP_UPLOAD_SYSMEM=1`
+  memory. The device logs which one it uses (`[d3d12] upload heaps in ...`), and `BOOTYTRAP_UPLOAD_SYSMEM=1`
   keeps them in system memory to compare the two. Readback buffers keep preferring `HOST_CACHED`.
 - Textures and default-heap buffers outside the arena prefer `DEVICE_LOCAL` and need no host access. When VRAM is
   full they still get memory, from the next type `memory_type_order` lists, which is system memory. The first one
-  that does is logged once (`[rt] d3d12: a N-byte allocation did not fit in device-local memory ...`, D3D-299,
+  that does is logged once (`[d3d12] a N-byte allocation did not fit in device-local memory ...`, D3D-299,
   `bootytrap::spilled_to_host`), so a run on a 4 GB GPU shows that it spilled (#2375).
 
 **Capacity.** The arena is sized by buffers, descriptor heaps and shader code, not by textures. The allocator

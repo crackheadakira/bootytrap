@@ -84,7 +84,7 @@ environment variable `BOOTYTRAP_UNIMPLEMENTED`, read once per process:
 
 | value | a call to the thunk |
 |---|---|
-| `log` (default) | prints `[rt] unimplemented: dll!name` once and returns 0 in rax and xmm0. This is what the runtime always did. |
+| `log` (default) | prints `[unimplemented] dll!name` once and returns 0 in rax and xmm0. This is what the runtime always did. |
 | `fail` | the same, but returns `E_NOTIMPL` (`0x80004001`) for imports known to return an `HRESULT`, and 0 for all others. |
 | `stop` | on the first call prints the import, the caller's return address as `module+RVA`, and rcx, rdx, r8 and r9 as the game passed them; then breaks if a debugger is attached (continuing returns the `fail` value), else ends the process with exit code 3. |
 
@@ -180,7 +180,7 @@ Current limits, by design:
   come after the DLLs' ones, for attach and for detach.
 - One executable holds index 0 at a time, and only after `reserve_tls_index0()` has run at process start. An
   executable mapped without it (the reservation failed, the `Loader` is used without it, or another executable
-  holds index 0) gets a helper index and a `[rt] loader: ... does not get module TLS index 0` line on stderr: its
+  holds index 0) gets a helper index and a `[loader] ... does not get module TLS index 0` line on stderr: its
   `/GA` code would read and write the TLS in slot 0, which is `bootytrap.exe`'s own or the other executable's, so
   `--run` and `--init` refuse it with an error and exit code 1, and a `Loader` user must not run its code.
 - Threads that ran bootytrap's code before the reservation keep nothing of their TLS: they find a fresh copy at the new

@@ -99,9 +99,9 @@ def check_queue_test_settings_ignored(output):
     lines = [re.sub(r"^\s*[0-9.]+ (?=\[rt\] )", "", line) for line in output.replace("\r\n", "\n").split("\n")]
     problems = []
     for name in QUEUE_TEST_SETTINGS:
-        if any(line.startswith(f"[rt] d3d12: {name}: ") for line in lines):
+        if any(line.startswith(f"[d3d12] {name}: ") for line in lines):
             problems.append(f"the game's device applied the test setting {name}")
-        if not any(line.startswith(f"[rt] d3d12: {name} is a test setting; the game's device ignores it")
+        if not any(line.startswith(f"[d3d12] {name} is a test setting; the game's device ignores it")
                    for line in lines):
             problems.append(f"the game's device did not say it ignores {name}")
     return problems

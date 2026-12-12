@@ -424,7 +424,7 @@ int main(int argc, char** argv) {
         size_t validation_length = 0;
         const bool wants_validation = getenv_s(&validation_length, validation, "BOOTYTRAP_VK_VALIDATION") == 0 &&
                                       validation_length > 1 && validation[0] != '0';
-        std::puts(wants_validation ? "Vulkan standalone device unavailable with BOOTYTRAP_VK_VALIDATION set (see the [rt] line above)"
+        std::puts(wants_validation ? "Vulkan standalone device unavailable with BOOTYTRAP_VK_VALIDATION set (see the runtime's line above)"
                                    : "Vulkan standalone device unavailable");
         return wants_validation ? 1 : 77;
     }

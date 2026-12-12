@@ -24,9 +24,9 @@ Documents\Bootytrap\
 At start the runtime prints what it loaded, for example:
 
 ```text
-[rt] mods: Mandy in the prison intro
-[rt] mods:   archetype player_story000_00 (0xE472B687) -> cs_mandy (0xD7C0CDFF)
-[rt] mods: 1 archetype swap(s) loaded; not applied yet: the archetype lookup hook for this executable is not known
+[mods] Mandy in the prison intro
+[mods]   archetype player_story000_00 (0xE472B687) -> cs_mandy (0xD7C0CDFF)
+[mods] 1 archetype swap(s) loaded; not applied yet: the archetype lookup hook for this executable is not known
 ```
 
 ## mod.json

@@ -23,11 +23,11 @@ Two traces are written independently:
 * **startup trace** (`--trace FILE`): one JSON object per line, flushed per event, so it survives a crash. Kinds
   and fields are in [`runtime/README.md`](../runtime/README.md) ("Startup trace").
 * **D3D12 trace** (`--trace-d3d12`): one `[d3d12-trace] #<seq> <method> <outcome>` line per call, on stderr. The
-  ordinary `[rt]` diagnostics stay separate.
+  the runtime's ordinary log lines stay separate.
 
 `tools/boot_trace.py` (archived) reads both and prints the triage units: modules, unimplemented calls and callers,
 DllMain/TLS results, exceptions with their stack frames, the exit, and the D3D12 calls by outcome and first call
-per method. The `[rt]` lines in the same stderr log carry the device parameters, feature ids and warnings; the
+per method. The runtime's log lines in the same stderr log carry the device parameters, feature ids and warnings; the
 summary leaves them as a count, so grep `^\[rt\]` for those.
 
 ## 2. Commands
@@ -102,9 +102,9 @@ Read the startup trace first; the first event that is not the expected one is th
    observation alone does not establish what caused the run to stop.
 5. **`exit` / `error`** — a clean exit is not a correct frame; continue to the D3D12 trace.
 6. **D3D12 trace** — the `failed`, `unsupported`, `refused` and `partial` lines name the method. A `partial`
-   submission ran the supported commands from a list. The runtime's `[rt]` diagnostic names the command it left out.
+   submission ran the supported commands from a list. The runtime's log names the command it left out.
    Compare the method's position with the public SDK vtable. An unknown slot is expected until the executable names it
-   (Q2, Q6). The `[rt]` lines in the same log carry the 24 device words, feature IDs and warnings.
+   (Q2, Q6). The runtime's log lines in the same log carry the 24 device words, feature IDs and warnings.
 7. **First frame** — after the device and queues, the first `CreateRootSignature`, PSO, `Draw*` and `PresentX` (or
    DXGI) calls are the frame's critical path. The layer's M0–M4 tests already exercise the offscreen parts; the
    present slots are the part that cannot be measured from the package alone.
@@ -123,8 +123,8 @@ the de-duplicated 1–22. It maps each question to the event to look for; it doe
 
 | # | Question | Signal in the first trace |
 |---|---|---|
-| 1 | `D3D12XboxCreateDevice` 24-word params and flags | first `D3D12XboxCreateDevice` in the D3D12 trace; the shim prints the 24 words as an `[rt]` line in the same log, with or without `--trace-d3d12` (grep `^\[rt\]`); accept unknown flags |
-| 2 | Xbox device/heap/queue/command-list slots | queue, fence and allocator method names in the D3D12 trace; device slots past the PC vtable print an `[rt] d3d12_xs: device slot …` line instead and record nothing; compare with the SDK vtable |
+| 1 | `D3D12XboxCreateDevice` 24-word params and flags | first `D3D12XboxCreateDevice` in the D3D12 trace; the shim prints the 24 words as a runtime log line in the same log, with or without `--trace-d3d12` (grep `^\[rt\]`); accept unknown flags |
+| 2 | Xbox device/heap/queue/command-list slots | queue, fence and allocator method names in the D3D12 trace; device slots past the PC vtable print an `[d3d12_xs] device slot …` line instead and record nothing; compare with the SDK vtable |
 | 3 | Root signature → `s0..s31` | `CreateRootSignature`, `SetGraphicsRootSignature`, then the shader's user-SGPR reads; mask `0x03000000` on a copy |
 | 4 | Descriptor bytes and heap increments | first `CreateShaderResourceView`/`CreateSampler` and the first draw; dump the heap bytes and compare with the T#/S# parser |
 | 5 | VA range and arena capacity | `GetGPUVirtualAddress` and every descriptor base; high-water mark |
@@ -133,9 +133,9 @@ the de-duplicated 1–22. It maps each question to the event to look for; it doe
 | 8 | XDXR desc layouts | measured in [xdxr.md](xdxr.md); the live signal is a non-empty stream desc at slot 62 |
 | 9 | Tiled textures / DCC | slot 76, `CopyTextureRegion`, resource descs; a `0x101` layout or tiled address |
 | 10 | Binning, DCC, VRS, wave MMA, stream output | shader-side answered by `tools/feature_scan.py` (archived); the trace adds PSO/stream subobjects |
-| 11 | `CheckFeatureSupport` answers | the call's `ok`/`failed` and the `[rt]` feature-id line; the answer itself is not logged yet |
+| 11 | `CheckFeatureSupport` answers | the call's `ok`/`failed` and the runtime's feature-id log line; the answer itself is not logged yet |
 | 12 | Async compute / copy queues | queue creation and cross-queue fences |
-| 13 | 144-byte push constants | device creation `[rt]` line; `push_constants_need_fallback` when the device reports fewer |
+| 13 | 144-byte push constants | the device creation log line; `push_constants_need_fallback` when the device reports fewer |
 | 14 | Two code-base stages in one PSO | PSO creation log; the index metadata (`uses_code_base`) |
 | 15 | `ExecuteIndirect` signatures | `CreateCommandSignature` and `ExecuteIndirect` calls |
 | 16 | UAV counters and typed buffer formats | UAV descs and V# format logs; formats outside `Gen.FORMATS` read 0 |
@@ -144,7 +144,7 @@ the de-duplicated 1–22. It maps each question to the event to look for; it doe
 | 19 | `0x03000000` root-signature bits | the root-signature blobs; the mask is a workaround, not the meaning |
 | 20 | Which BVH builder programs the game uses | slot-62 PSOs on the first RT frame; map each to its `ILDN` container |
 | 21 | PIX `Metadata` blob | metadata values; 0 and 1 are decoded silently, so an `unsupported` line means an unexpected value; if it is 2, decode the console blob from the executable's PIX calls, not the PC WinPixEventRuntime layout |
-| 22 | `CheckFeatureSupport(OPTIONS5)` RaytracingTier | the `[rt]` feature id; the tier answer itself is not logged yet, and `DispatchRays` stays unimplemented |
+| 22 | `CheckFeatureSupport(OPTIONS5)` RaytracingTier | the logged feature id; the tier answer itself is not logged yet, and `DispatchRays` stays unimplemented |
 
 ## 5. What a good first run looks like
 

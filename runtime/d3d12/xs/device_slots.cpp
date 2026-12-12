@@ -143,7 +143,7 @@ void note_device_unforwarded(unsigned slot, const char* why, std::uint64_t a1, s
     const char* name = slot < std::size(kXboxDeviceMethods) ? kXboxDeviceMethods[slot].name : "unknown";
     char key[112], line[320];
     std::snprintf(key, sizeof(key), "device slot %u (%s) not forwarded", slot, name);
-    std::snprintf(line, sizeof(line), "[rt] d3d12_xs: %s: %s; first args 0x%llx 0x%llx", key, why,
+    std::snprintf(line, sizeof(line), "[d3d12_xs] %s: %s; first args 0x%llx 0x%llx", key, why,
                   (unsigned long long)a1, (unsigned long long)a2);
     if (bootytrap::errors::note("d3d12_xs", key, line)) BT_INFO("d3d12_xs", "%s\n", line + 15);
 }

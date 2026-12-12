@@ -465,7 +465,7 @@ int main() {
         EXPECT(SUCCEEDED(fence->SetEventOnCompletion(signalled, nullptr)));
         const unsigned real_out_of_date = driver::out_of_date;
 
-        // Three of the failures below make the runtime log "[rt] d3d12: present failed"; say so first, so the log is
+        // Three of the failures below make the runtime log "[d3d12] present failed"; say so first, so the log is
         // not read as a fault.
         std::fprintf(stderr, "injecting presenter failures: the next three \"present failed\" lines (VkResult "
                              "-1000001004 twice, then -1) are expected\n");

@@ -613,8 +613,8 @@ int main() {
                   probe.send_result == FALSE && probe.send_error == ERROR_WINHTTP_CANNOT_CONNECT &&
                   probe.request_closed != FALSE,
               "request sent during connection HANDLE_CREATED fails with ERROR_WINHTTP_CANNOT_CONNECT");
-        check(logged.find("[rt] winhttp: offline, refused created-cb.invalid:8443") != std::string::npos &&
-                  logged.find("[rt] winhttp: offline, refused :0") == std::string::npos,
+        check(logged.find("[winhttp] offline, refused created-cb.invalid:8443") != std::string::npos &&
+                  logged.find("[winhttp] offline, refused :0") == std::string::npos,
               "refused-server log inside HANDLE_CREATED records server:port instead of :0");
         close(connection);
         close(session);

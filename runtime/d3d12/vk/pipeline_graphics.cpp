@@ -872,7 +872,7 @@ bool PipelineState::rect_stages(std::vector<VkShaderModule>& modules, std::vecto
     std::string why;
     const auto refuse = [&](const std::string& reason) {
         const std::string key = "RECTLIST drawn as triangles: " + reason;
-        const std::string line = "[rt] d3d12: " + key + "; pipeline " + stage_names();
+        const std::string line = "[d3d12] " + key + "; pipeline " + stage_names();
         if (bootytrap::errors::note("d3d12", key, line.c_str())) BT_INFO("d3d12", "%s\n", line.c_str() + 12);
         return false;
     };
