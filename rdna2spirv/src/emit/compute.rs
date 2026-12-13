@@ -41,6 +41,10 @@ pub struct Types {
     pub v4uint: Id,
 }
 
+/// Boolean specialization constant: heap_base's low dword is 0 (the runtime placed its window at a 4 GiB boundary).
+/// Every stage reads it; unset, heap_base is used as pushed
+pub const HEAP_ALIGNED_SPEC_ID: u32 = 40;
+
 pub struct Lower<'a> {
     pub m: Module,
     pub p: &'a ir::Program,
@@ -1524,6 +1528,12 @@ impl Lower<'_> {
                 self.m.value(Op::Load, self.t.uint, &[p])
             })
             .collect();
+        // The runtime's window at a 4 GiB boundary (HEAP_ALIGNED_SPEC_ID set): the low dword is 0, and the driver,
+        // specializing, folds away every carry out of it
+        let aligned = self.m.spec_constant_false(HEAP_ALIGNED_SPEC_ID);
+        let zero = self.u(0);
+        let low = self.m.value(Op::Select, self.t.uint, &[aligned, zero, words[0]]);
+        let words = [low, words[1]];
         let v2 = self.m.vector(self.t.uint, 2);
         let pair = self
             .m

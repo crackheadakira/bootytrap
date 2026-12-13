@@ -431,6 +431,7 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
         VkPipelineShaderStageCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         info.stage = stage.bit;
         info.pName = "main";
+        info.pSpecializationInfo = heap_specialization();
         subgroup_size_for(*stage.entry, required_sizes[stage_infos.size()], info);
         stage_infos.push_back(info);
         recipe_.codes.push_back({stage.entry, stage.patched ? intern_spirv(std::move(stage.words)) : nullptr});

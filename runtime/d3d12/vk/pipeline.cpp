@@ -709,6 +709,7 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
     pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     // The module is made by the compile and destroyed after it, as for graphics pipelines (build_formats).
     pipeline_info.stage.pName = "main";
+    pipeline_info.stage.pSpecializationInfo = heap_specialization();
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_size{};
     subgroup_size_for(*entry, required_size, pipeline_info.stage);
     pipeline_info.layout = pipeline_.layout;

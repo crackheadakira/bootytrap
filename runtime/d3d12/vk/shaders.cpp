@@ -1,4 +1,5 @@
 // Shader helpers: per-bytecode records, module facts, SPIR-V checks, the rect geometry shader, the shader library.
+#include <atomic>
 #include "d3d12/vk/device.h"
 #include "os/process.h"
 
@@ -42,6 +43,21 @@ constexpr std::uint32_t kQuadMaskSpecId = 30;
 // a 32-bit export of the two sources when the format needs more than 16 bits
 constexpr std::uint32_t kExport32SpecId = 32;
 
+namespace {
+std::atomic<bool> heap_aligned{false};
+const VkSpecializationMapEntry kHeapEntry{kHeapAlignedSpecId, 0, sizeof(VkBool32)};
+const VkBool32 kHeapValue = VK_TRUE;
+const VkSpecializationInfo kHeapInfo{1, &kHeapEntry, sizeof(VkBool32), &kHeapValue};
+}  // namespace
+
+void set_heap_aligned(std::uint64_t heap_base) {
+    heap_aligned.store((heap_base & 0xFFFF'FFFFull) == 0, std::memory_order_relaxed);
+}
+
+const VkSpecializationInfo* heap_specialization() {
+    return heap_aligned.load(std::memory_order_relaxed) ? &kHeapInfo : nullptr;
+}
+
 const VkSpecializationInfo* fragment_specialization(FragmentSpecialization& s, bool quad_mask,
                                                     std::uint32_t wide_targets) {
     std::uint32_t n = 0;
@@ -49,6 +65,7 @@ const VkSpecializationInfo* fragment_specialization(FragmentSpecialization& s, b
         s.entries[n] = {id, n * std::uint32_t(sizeof(VkBool32)), sizeof(VkBool32)};
         s.values[n++] = VK_TRUE;
     };
+    if (heap_aligned.load(std::memory_order_relaxed)) add(kHeapAlignedSpecId);
     if (quad_mask) add(kQuadMaskSpecId);
     for (std::uint32_t rt = 0; rt < 8; ++rt)
         if (wide_targets >> rt & 1) add(kExport32SpecId + rt);

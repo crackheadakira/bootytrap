@@ -143,9 +143,15 @@ constexpr D3D_ROOT_SIGNATURE_VERSION kHighestRootSignatureVersion = D3D_ROOT_SIG
 void log_once(const char* what, int value);
 void report_subgroup_unavailable(const bootytrap::ShaderEntry& entry, const bootytrap::SubgroupRequest& request,
                                  const bootytrap::SubgroupSizeCaps& caps);
+// The translator's specialization constant for every stage (rdna2spirv HEAP_ALIGNED_SPEC_ID): heap_base's low dword
+// is 0, so the driver folds the carries of its rebasing away. Set when the device's window sits at a 4 GiB boundary.
+constexpr std::uint32_t kHeapAlignedSpecId = 40;
+void set_heap_aligned(std::uint64_t heap_base);
+// A non-pixel stage's specialization: the heap one when it applies, else null
+const VkSpecializationInfo* heap_specialization();
 struct FragmentSpecialization {
-    VkSpecializationMapEntry entries[9]{};
-    VkBool32 values[9]{};
+    VkSpecializationMapEntry entries[10]{};
+    VkBool32 values[10]{};
     VkSpecializationInfo info{};
 };
 // The pixel stage's specialization: the quad mask and the targets written with 32-bit exports; null for neither

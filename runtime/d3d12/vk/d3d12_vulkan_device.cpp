@@ -531,26 +531,37 @@ bool Device::create_window() {
     pa.buffer = probe;
     const std::uint64_t top = vk.vkGetBufferOpaqueCaptureAddress(dev, &pa);
     vk.vkDestroyBuffer(dev, probe, nullptr);
-    const VkDeviceAddress base = (top - (count - 1) * DeviceState::Window::kBuffer) & ~VkDeviceAddress(0x3FFFFF);
+    const VkDeviceAddress highest = top - (count - 1) * DeviceState::Window::kBuffer;
     at.pNext = info.pNext;
     info.pNext = &at;
-    for (std::size_t k = 0; k < count; ++k) {
-        at.opaqueCaptureAddress = base + k * DeviceState::Window::kBuffer;
-        VkBuffer b = VK_NULL_HANDLE;
-        if (vk.vkCreateBuffer(dev, &info, nullptr, &b) != VK_SUCCESS || address_of(b) != at.opaqueCaptureAddress) {
-            BT_INFO("d3d12", "GPU window: buffer %zu not placed at 0x%llx\n", k,
-                         static_cast<unsigned long long>(at.opaqueCaptureAddress));
-            if (b) vk.vkDestroyBuffer(dev, b, nullptr);
-            for (VkBuffer made : window.buffers) vk.vkDestroyBuffer(dev, made, nullptr);
-            window.buffers.clear();
-            return false;
+    // At a 4 GiB boundary first: heap_base's low dword 0 lets every shader drop its rebasing carries
+    // (kHeapAlignedSpecId). Where the driver refuses that, at a 4 MiB one as before.
+    const auto place = [&](VkDeviceAddress base) {
+        for (std::size_t k = 0; k < count; ++k) {
+            at.opaqueCaptureAddress = base + k * DeviceState::Window::kBuffer;
+            VkBuffer b = VK_NULL_HANDLE;
+            if (vk.vkCreateBuffer(dev, &info, nullptr, &b) != VK_SUCCESS ||
+                address_of(b) != at.opaqueCaptureAddress) {
+                BT_INFO("d3d12", "GPU window: buffer %zu not placed at 0x%llx\n", k,
+                        static_cast<unsigned long long>(at.opaqueCaptureAddress));
+                if (b) vk.vkDestroyBuffer(dev, b, nullptr);
+                for (VkBuffer made : window.buffers) vk.vkDestroyBuffer(dev, made, nullptr);
+                window.buffers.clear();
+                return false;
+            }
+            if (window.buffers.empty()) {
+                VkMemoryRequirements requirements{};
+                vk.vkGetBufferMemoryRequirements(dev, b, &requirements);
+                window.memory_types = requirements.memoryTypeBits;
+            }
+            window.buffers.push_back(b);
         }
-        if (window.buffers.empty()) {
-            VkMemoryRequirements requirements{};
-            vk.vkGetBufferMemoryRequirements(dev, b, &requirements);
-            window.memory_types = requirements.memoryTypeBits;
-        }
-        window.buffers.push_back(b);
+        return true;
+    };
+    VkDeviceAddress base = highest & ~VkDeviceAddress(0xFFFF'FFFF);
+    if (!place(base)) {
+        base = highest & ~VkDeviceAddress(0x3FFFFF);
+        if (!place(base)) return false;
     }
     window.base = base;
     window.size = count * DeviceState::Window::kBuffer;
@@ -585,6 +596,7 @@ bool Device::attach_window() {
     arena.buffer = window.buffers[0];
     arena.address = window.base;
     state_.context->set_heap_base(window.base);
+    set_heap_aligned(window.base);
     state_.context->set_zero_page(arena.buffer, 0, kArenaReserved);
     state_.context->set_arena(arena.buffer, arena.size);
     state_.context->set_window_buffers(window.buffers, DeviceState::Window::kBuffer);
@@ -684,6 +696,7 @@ bool Device::create_arena() {
                 arena.peak_end = kArenaReserved;
                 arena.log = sw::get(sw::ARENA_LOG);
                 state_.context->set_heap_base(arena.address);
+                set_heap_aligned(arena.address);
                 state_.context->set_zero_page(arena.buffer, 0, kArenaReserved);
                 state_.context->set_arena(arena.buffer, arena.size);
                 BT_INFO("d3d12", "GPU address arena: %llu MiB backed in 64 MiB chunks as it is used\n",
@@ -724,6 +737,7 @@ bool Device::create_arena() {
     arena.peak_end = kArenaReserved;
     arena.log = sw::get(sw::ARENA_LOG);
     state_.context->set_heap_base(arena.address);
+    set_heap_aligned(arena.address);
     state_.context->set_zero_page(arena.buffer, 0, kArenaReserved);
     state_.context->set_arena(arena.buffer, arena.size);
     return true;
