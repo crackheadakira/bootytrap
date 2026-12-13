@@ -41,6 +41,9 @@ OP_LOAD = 61
 OP_STORE = 62
 OP_DECORATE = 71
 OP_FADD = 129
+OP_TYPE_INT = 21
+OP_CONVERT_S_TO_F = 111
+OP_COMPOSITE_CONSTRUCT = 80
 OP_LABEL = 248
 OP_RETURN = 253
 
@@ -56,6 +59,7 @@ DEC_BUILTIN = 11
 DEC_FLAT = 14
 DEC_LOCATION = 30
 BUILTIN_POSITION = 0
+BUILTIN_VERTEX_INDEX = 42
 
 
 def _inst(opcode, *words):
@@ -77,7 +81,9 @@ def stub_name(kind, locations):
 
 
 def build_vs_stub(out_locations=()):
-    """Minimal Vertex SPIR-V 1.0 module writing BuiltIn Position=(0,0,0,1) and vec4(0) to each Location."""
+    """Minimal Vertex SPIR-V 1.0 module writing BuiltIn Position=(0,0,0,1) and, to each Location, a vec4 made from
+    VertexIndex (float(VertexIndex) + location in every component). Constants would let the driver fold them into the
+    pixel shader it is linked with, and the offline statistics would then measure a smaller program than the game's."""
     locs = sorted({int(x) for x in out_locations})
     nid = 1
 
@@ -91,45 +97,64 @@ def build_vs_stub(out_locations=()):
     id_fn = alloc()
     id_float = alloc()
     id_v4 = alloc()
+    id_int = alloc()
     id_ptr_out = alloc()
+    id_ptr_in_int = alloc()
     id_f0 = alloc()
     id_f1 = alloc()
     id_pos_val = alloc()
-    id_zero_v4 = alloc()
     id_out_pos = alloc()
-    out_vars = [(loc, alloc()) for loc in locs]
+    id_vertex_index = alloc()
+    out_vars = [(loc, alloc(), alloc()) for loc in locs]  # location, variable, its offset constant
     id_main = alloc()
     id_entry = alloc()
+    id_vi = alloc()
+    id_vf = alloc()
+    id_vv = alloc()
+    out_vals = [alloc() for _ in locs]
 
-    iface = [id_out_pos] + [vid for _, vid in out_vars]
+    iface = [id_out_pos, id_vertex_index] + [vid for _, vid, _ in out_vars]
     words = [SPIRV_MAGIC, SPIRV_VERSION_1_0, 0, nid, 0]
     words += _inst(OP_CAPABILITY, CAP_SHADER)
     words += _inst(OP_MEMORY_MODEL, ADDR_LOGICAL, MEM_GLSL450)
     words += _inst(OP_ENTRY_POINT, EXEC_VERTEX, id_main, *_encode_str("main"), *iface)
     words += _inst(OP_DECORATE, id_out_pos, DEC_BUILTIN, BUILTIN_POSITION)
-    for loc, vid in out_vars:
+    words += _inst(OP_DECORATE, id_vertex_index, DEC_BUILTIN, BUILTIN_VERTEX_INDEX)
+    for loc, vid, _ in out_vars:
         words += _inst(OP_DECORATE, vid, DEC_LOCATION, loc)
 
     words += _inst(OP_TYPE_VOID, id_void)
     words += _inst(OP_TYPE_FUNCTION, id_fn, id_void)
     words += _inst(OP_TYPE_FLOAT, id_float, 32)
     words += _inst(OP_TYPE_VECTOR, id_v4, id_float, 4)
+    words += _inst(OP_TYPE_INT, id_int, 32, 1)
     words += _inst(OP_TYPE_POINTER, id_ptr_out, STORAGE_OUTPUT, id_v4)
+    words += _inst(OP_TYPE_POINTER, id_ptr_in_int, STORAGE_INPUT, id_int)
     words += _inst(OP_CONSTANT, id_float, id_f0, 0x00000000)
     words += _inst(OP_CONSTANT, id_float, id_f1, 0x3F800000)
     words += _inst(OP_CONSTANT_COMPOSITE, id_v4, id_pos_val, id_f0, id_f0, id_f0, id_f1)
-    words += _inst(OP_CONSTANT_COMPOSITE, id_v4, id_zero_v4, id_f0, id_f0, id_f0, id_f0)
+    for loc, _, kid in out_vars:
+        k = struct.unpack("<I", struct.pack("<f", float(loc)))[0]
+        kf = alloc()
+        words += _inst(OP_CONSTANT, id_float, kf, k)
+        words += _inst(OP_CONSTANT_COMPOSITE, id_v4, kid, kf, kf, kf, kf)
     words += _inst(OP_VARIABLE, id_ptr_out, id_out_pos, STORAGE_OUTPUT)
-    for _, vid in out_vars:
+    words += _inst(OP_VARIABLE, id_ptr_in_int, id_vertex_index, STORAGE_INPUT)
+    for _, vid, _ in out_vars:
         words += _inst(OP_VARIABLE, id_ptr_out, vid, STORAGE_OUTPUT)
 
     words += _inst(OP_FUNCTION, id_void, id_main, 0, id_fn)
     words += _inst(OP_LABEL, id_entry)
     words += _inst(OP_STORE, id_out_pos, id_pos_val)
-    for _, vid in out_vars:
-        words += _inst(OP_STORE, vid, id_zero_v4)
+    words += _inst(OP_LOAD, id_int, id_vi, id_vertex_index)
+    words += _inst(OP_CONVERT_S_TO_F, id_float, id_vf, id_vi)
+    words += _inst(OP_COMPOSITE_CONSTRUCT, id_v4, id_vv, id_vf, id_vf, id_vf, id_vf)
+    for (_, vid, kid), val in zip(out_vars, out_vals):
+        words += _inst(OP_FADD, id_v4, val, id_vv, kid)
+        words += _inst(OP_STORE, vid, val)
     words += _inst(OP_RETURN)
     words += _inst(OP_FUNCTION_END)
+    words[3] = nid
     return struct.pack(f"<{len(words)}I", *words)
 
 
