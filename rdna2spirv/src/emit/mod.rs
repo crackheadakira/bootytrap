@@ -173,9 +173,12 @@ pub enum Native {
     /// selects) as ShuffleXor or SPV_AMD_shader_ballot's masked swizzle, which RADV runs as DPP or a swizzle instead
     /// of a shuffle by index (a readlane loop on a wave64)
     LanePattern = 128,
+    /// v_cvt_pkrtz_f16_f32 as PackHalf2x16, which RADV lowers to the same round-toward-zero instruction
+    /// (pack_half_2x16_rtz_split); two constant operands still fold in the translator, NIR's folding rounds to nearest
+    F16Pack = 256,
 }
 
-pub const NATIVE_NAMES: [(&str, Native); 8] = [
+pub const NATIVE_NAMES: [(&str, Native); 9] = [
     ("f16_fma", Native::F16Fma),
     ("f16_convert", Native::F16Convert),
     ("float_round", Native::FloatRound),
@@ -184,6 +187,7 @@ pub const NATIVE_NAMES: [(&str, Native); 8] = [
     ("float_clamp", Native::FloatClamp),
     ("lane_count", Native::LaneCount),
     ("lane_pattern", Native::LanePattern),
+    ("f16_pack", Native::F16Pack),
 ];
 
 static NATIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

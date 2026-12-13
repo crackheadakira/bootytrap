@@ -351,8 +351,8 @@ impl Lower<'_> {
 }
 
 /// --native-buffers: the instruction as the hardware's, its operands as the console gave them (a zero constant voffset
-/// or vindex where offen or idxen is off). Ok(false): a form left to the emulation (d16 formats, format stores,
-/// atomics, sub-dword accesses, lds or tfe, a tbuffer format not mapped).
+/// or vindex where offen or idxen is off). Ok(false): a form left to the emulation (d16 tbuffer loads, atomics, sub-dword
+/// accesses, lds or tfe, a tbuffer format not mapped).
 fn native(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R<bool> {
     let Fields::Buffer {
         addr,
@@ -381,7 +381,8 @@ fn native(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R<bool
         }
     };
     let comps = |s: &str| s.rsplit('_').next().map_or(0, |c| c.len() as u8);
-    // (opcode, components, store, tbuffer format)
+    // (opcode, components, store, tbuffer format); d16: two components per register
+    let d16 = name.contains("_d16_");
     let (op, n, store, fmt) = if let Some(rest) = name.strip_prefix("buffer_load_dword") {
         let Some(n) = count(rest) else {
             return Ok(false);
@@ -392,8 +393,12 @@ fn native(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R<bool
             return Ok(false);
         };
         (super::bvh::BUFFER_STORE, n, true, None)
-    } else if name.starts_with("buffer_load_format_") && !name.contains("d16") {
+    } else if name.starts_with("buffer_load_format_") && !d16 {
         (super::bvh::BUFFER_LOAD_FORMAT, comps(name), false, None)
+    } else if name.starts_with("buffer_load_format_d16_") {
+        (super::bvh::BUFFER_LOAD_FORMAT_D16, comps(name), false, None)
+    } else if name.starts_with("buffer_store_format_") {
+        (super::bvh::BUFFER_STORE_FORMAT, comps(name), true, None)
     } else if name.starts_with("tbuffer_load_format_") && !name.contains("d16") {
         let n = comps(name);
         match format {
@@ -429,40 +434,51 @@ fn native(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R<bool
     // Coherent (glc dlc) as the emulation's loads: glc, or a compute shader whose waves share memory through it
     // (08b23a1b6: the face network's FormulaOperation, 16 waves over one register file in memory)
     let coherent = cache.glc || (!store && l.waves_share_memory);
-    let (kbase, kacc) = (l.u(u32::from(offset)), l.u(u32::from(coherent)));
-    let ty = if n == 1 {
+    let (kbase, kacc) = (l.u(u32::from(offset)), l.u(u32::from(coherent) | u32::from(d16) << 1));
+    // the format forms' component count, as an operand: d16 data is in registers of two
+    let channels = matches!(op, super::bvh::BUFFER_STORE_FORMAT | super::bvh::BUFFER_LOAD_FORMAT_D16)
+        .then(|| l.u(u32::from(n)));
+    let words_n = if d16 { n.div_ceil(2) } else { n };
+    let ty = if words_n == 1 {
         l.t.uint
     } else {
-        l.m.vector(l.t.uint, u32::from(n))
+        l.m.vector(l.t.uint, u32::from(words_n))
     };
     let g = l.guard_id(guard);
     let merge = l.begin_if(g);
     let set = l.bootytrap_set();
     if store {
-        let words: Vec<Id> = (0..n).map(|i| l.get(Reg::V(reg + i))).collect();
-        let data = if n == 1 {
+        let words: Vec<Id> = (0..words_n).map(|i| l.get(Reg::V(reg + i))).collect();
+        let data = if words_n == 1 {
             words[0]
         } else {
             l.op(Op::CompositeConstruct, ty, &words)
         };
         let void = l.t.void;
-        l.op(
-            Op::ExtInst,
-            void,
-            &[set, op, data, desc, voff, soff, vidx, kbase, kacc],
-        );
+        let mut args = vec![set, op, data, desc, voff, soff, vidx, kbase, kacc];
+        args.extend(channels);
+        l.op(Op::ExtInst, void, &args);
     } else {
         let mut args = vec![set, op, desc, voff, soff, vidx, kbase, kacc];
         if let Some(f) = fmt {
             args.push(l.u(f));
         }
+        args.extend(channels);
         let r = l.op(Op::ExtInst, ty, &args);
-        for i in 0..n {
-            let x = if n == 1 {
+        for i in 0..words_n {
+            let mut x = if words_n == 1 {
                 r
             } else {
                 l.m.value(Op::CompositeExtract, l.t.uint, &[r, u32::from(i)])
             };
+            // an odd last d16 component keeps its register's high half
+            if d16 && n % 2 == 1 && i == words_n - 1 {
+                let old = l.get(Reg::V(reg + i));
+                let (khi, klo) = (l.u(0xFFFF_0000), l.u(0xFFFF));
+                let hi = l.uop(Op::BitwiseAnd, &[old, khi]);
+                let lo = l.uop(Op::BitwiseAnd, &[x, klo]);
+                x = l.uop(Op::BitwiseOr, &[hi, lo]);
+            }
             l.set(Reg::V(reg + i), x);
         }
     }

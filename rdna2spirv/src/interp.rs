@@ -2239,6 +2239,17 @@ impl<'m> Run<'m> {
                 let (w, n) = (self.cfg.workgroup_id, self.cfg.num_workgroups);
                 Ok(Val::S((w[0] + n[0] * (w[1] + n[1] * w[2])) as u64))
             }
+            12 => {
+                // MulLegacy(a, b): +0 when either is +-0, inf and NaN included; else a * b
+                let a = f32::from_bits(self.s(l, w[4])? as u32);
+                let b = f32::from_bits(self.s(l, w[5])? as u32);
+                let r = if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+                Ok(Val::S(u64::from(r.to_bits())))
+            }
+            10 | 11 => Err(format!(
+                "Bootytrap.AMD {} is not modelled in the interpreter",
+                if w[3] == 10 { "BufferStoreFormat" } else { "BufferLoadFormatD16" }
+            )),
             k => Err(format!("Bootytrap.AMD instruction {k}")),
         }
     }

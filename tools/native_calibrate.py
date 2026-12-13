@@ -97,6 +97,11 @@ FEATURES = {
         ("v_mul_f32 omod clamp", ["v_mul_f32_e64 v5, v1, v2 clamp mul:2"], "f32"),
         ("clamp -> add", ["v_mul_f32_e64 v6, v1, v2 clamp", "v_add_f32_e32 v5, v6, v3"], "f32"),
     ],
+    "f16_pack": [
+        ("v_cvt_pkrtz_f16_f32", ["v_cvt_pkrtz_f16_f32_e64 v5, v1, v2"], "f32"),
+        ("v_cvt_pkrtz_f16_f32 mods", ["v_cvt_pkrtz_f16_f32_e64 v5, -v1, |v2|"], "f32"),
+        ("mul -> pkrtz", ["v_mul_f32_e32 v6, v1, v2", "v_cvt_pkrtz_f16_f32_e64 v5, v6, v3"], "f32"),
+    ],
     "lane_count": [
         ("v_mbcnt_lo sgpr", ["v_readfirstlane_b32 s10, v1", "v_mbcnt_lo_u32_b32 v5, s10, v2"], "f32"),
         ("v_mbcnt_hi sgpr", ["v_readfirstlane_b32 s10, v1", "v_mbcnt_hi_u32_b32 v5, s10, v2"], "f32"),

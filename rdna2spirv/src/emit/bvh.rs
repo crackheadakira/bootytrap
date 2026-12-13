@@ -139,6 +139,14 @@ pub const TYPED_BUFFER_LOAD: u32 = 6;
 pub const BUFFER_STORE: u32 = 7;
 /// Opcode 8: uintN SBufferLoad(uvec4 V#, uint byte offset), s_buffer_load through the scalar cache
 pub const S_BUFFER_LOAD: u32 = 8;
+/// BufferStoreFormat(data, V#, voffset, soffset, vindex, const base, const access, const channels): buffer_store_format_*
+/// (access bit 1: d16, the data as dwords of two 16-bit values) (patches/mesa/bootytrap-format-buffers.patch)
+pub const BUFFER_STORE_FORMAT: u32 = 10;
+/// BufferLoadFormatD16(V#, voffset, soffset, vindex, const base, const access, const channels): buffer_load_format_d16_*
+/// as dwords of two 16-bit values, an odd last one in the low half
+pub const BUFFER_LOAD_FORMAT_D16: u32 = 11;
+/// MulLegacy(float a, float b): v_mul_legacy_f32 as NIR fmulz (patches/mesa/bootytrap-mul-legacy.patch)
+pub const MUL_LEGACY: u32 = 12;
 
 // The console's own operands, unchanged: the hardware instruction reads the same descriptor and node pointer
 fn native(l: &mut Lower, is64: bool, desc: &[Id], regs: &[u8], d: u8, guard: Option<Bool>) -> R {

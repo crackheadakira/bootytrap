@@ -1,0 +1,103 @@
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -1084,6 +1084,61 @@
+       vtn_push_nir_ssa(b, w[2], r);
+       return true;
+    }
++   case 10: {
++      /* BufferStoreFormat(data, uvec4 V#, uint voffset, uint soffset, uint vindex, const base, const access,
++       * const channels): the console's buffer_store_format_*, converted by the V#'s format. access bit 1: d16, the
++       * data as dwords of two 16-bit values, low first */
++      vtn_fail_if(count != 13, "Bootytrap.AMD BufferStoreFormat operand count");
++      const unsigned access_bits = vtn_constant_uint(b, w[11]), channels = vtn_constant_uint(b, w[12]);
++      vtn_fail_if(channels < 1 || channels > 4, "Bootytrap.AMD BufferStoreFormat channels");
++      nir_def *data = vtn_get_nir_ssa(b, w[5]);
++      if (access_bits & 2) {
++         nir_def *halves[4];
++         for (unsigned c = 0; c < channels; c++) {
++            nir_def *word = nir_channel(&b->nb, data, c / 2);
++            halves[c] = nir_channel(&b->nb, nir_unpack_32_2x16(&b->nb, word), c % 2);
++         }
++         data = nir_vec(&b->nb, halves, channels);
++      } else {
++         vtn_fail_if(data->num_components != channels, "Bootytrap.AMD BufferStoreFormat data size");
++      }
++      nir_def *desc = nir_read_first_invocation(&b->nb, vtn_get_nir_ssa(b, w[6]));
++      nir_def *soff = nir_read_first_invocation(&b->nb, vtn_get_nir_ssa(b, w[8]));
++      enum gl_access_qualifier access = ACCESS_KEEP_SCALAR | ACCESS_USES_FORMAT_AMD;
++      if (access_bits & 1)
++         access |= ACCESS_COHERENT;
++      nir_store_buffer_amd(&b->nb, data, desc, vtn_get_nir_ssa(b, w[7]), soff, vtn_get_nir_ssa(b, w[9]),
++                           .base = vtn_constant_uint(b, w[10]), .write_mask = BITFIELD_MASK(channels),
++                           .memory_modes = nir_var_mem_ssbo, .access = access,
++                           .align_mul = (access_bits & 2) ? 2 : 4);
++      return true;
++   }
++   case 11: {
++      /* BufferLoadFormatD16(uvec4 V#, uint voffset, uint soffset, uint vindex, const base, const access,
++       * const channels): buffer_load_format_d16_*, its 16-bit values as dwords of two, low first (an odd last one in
++       * the low half, the high half 0: the translator keeps the register's own) */
++      vtn_fail_if(count != 12, "Bootytrap.AMD BufferLoadFormatD16 operand count");
++      const unsigned channels = vtn_constant_uint(b, w[11]);
++      vtn_fail_if(channels < 1 || channels > 4, "Bootytrap.AMD BufferLoadFormatD16 channels");
++      nir_def *desc = nir_read_first_invocation(&b->nb, vtn_get_nir_ssa(b, w[5]));
++      nir_def *soff = nir_read_first_invocation(&b->nb, vtn_get_nir_ssa(b, w[7]));
++      enum gl_access_qualifier access = ACCESS_KEEP_SCALAR | ACCESS_USES_FORMAT_AMD;
++      if (vtn_constant_uint(b, w[10]) & 1)
++         access |= ACCESS_COHERENT;
++      nir_def *h = nir_load_buffer_amd(&b->nb, channels, 16, desc, vtn_get_nir_ssa(b, w[6]), soff,
++                                       vtn_get_nir_ssa(b, w[8]), .base = vtn_constant_uint(b, w[9]),
++                                       .memory_modes = nir_var_mem_ssbo, .access = access, .align_mul = 2,
++                                       .dest_type = nir_type_uint16);
++      nir_def *words[2];
++      const unsigned n = (channels + 1) / 2;
++      for (unsigned i = 0; i < n; i++) {
++         nir_def *lo = nir_channel(&b->nb, h, 2 * i);
++         nir_def *hi = 2 * i + 1 < channels ? nir_channel(&b->nb, h, 2 * i + 1) : nir_imm_intN_t(&b->nb, 0, 16);
++         words[i] = nir_pack_32_2x16_split(&b->nb, lo, hi);
++      }
++      vtn_push_nir_ssa(b, w[2], nir_vec(&b->nb, words, n));
++      return true;
++   }
+    case 9: {
+       /* WorkgroupIndex(): the flat workgroup index, which the mesh stage gets as one value on GFX10.3 and would
+        * otherwise split into WorkgroupId with divisions by NumWorkgroups for the shader to multiply back together */
+--- a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+@@ -2860,6 +2860,36 @@
+    memory_sync_info sync(aco_storage_mode_from_nir_mem_mode(mem_mode),
+                          written_once ? semantic_can_reorder : semantic_none);
+ 
++   /* Bootytrap.AMD BufferStoreFormat: one buffer_store_format_* (d16 for 16-bit data), converted by the V#'s
++    * format, as the image path's buffer stores; never split */
++   if (nir_intrinsic_access(intrin) & ACCESS_USES_FORMAT_AMD) {
++      const bool d16 = intrin->src[0].ssa->bit_size == 16;
++      const unsigned n = intrin->src[0].ssa->num_components;
++      static const aco_opcode ops[2][4] = {
++         {aco_opcode::buffer_store_format_x, aco_opcode::buffer_store_format_xy,
++          aco_opcode::buffer_store_format_xyz, aco_opcode::buffer_store_format_xyzw},
++         {aco_opcode::buffer_store_format_d16_x, aco_opcode::buffer_store_format_d16_xy,
++          aco_opcode::buffer_store_format_d16_xyz, aco_opcode::buffer_store_format_d16_xyzw}};
++      assert(n >= 1 && n <= 4);
++      Temp data = as_vgpr(ctx, store_src);
++      Temp write_voffset = v_offset;
++      unsigned const_offset = resolve_excess_vmem_const_offset(bld, write_voffset, nir_intrinsic_base(intrin));
++      offen = write_voffset.id();
++      Operand vaddr_op(v1);
++      if (offen && idxen)
++         vaddr_op = bld.pseudo(aco_opcode::p_create_vector, bld.def(v2), idx, write_voffset);
++      else if (offen)
++         vaddr_op = Operand(write_voffset);
++      else if (idxen)
++         vaddr_op = Operand(idx);
++      ac_hw_cache_flags cache = get_cache_flags(ctx, nir_intrinsic_access(intrin), ac_access_type_store_subdword);
++      Instruction* mubuf = bld.mubuf(ops[d16][n - 1], Operand(descriptor), vaddr_op, s_offset, Operand(data),
++                                     const_offset, offen, idxen, /* addr64 */ false, /* disable_wqm */ false, cache)
++                              .instr;
++      mubuf->mubuf().sync = sync;
++      return;
++   }
++
+    unsigned write_count = 0;
+    Temp write_datas[32];
+    unsigned offsets[32];

@@ -1,0 +1,16 @@
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -1139,6 +1139,13 @@
+       vtn_push_nir_ssa(b, w[2], nir_vec(&b->nb, words, n));
+       return true;
+    }
++   case 12: {
++      /* MulLegacy(float a, float b): v_mul_legacy_f32, +0 when either operand is +-0 (inf and NaN included), else
++       * a * b: NIR's fmulz, one instruction instead of the compare/min/select form the translator emits otherwise */
++      vtn_fail_if(count != 7, "Bootytrap.AMD MulLegacy takes 2 operands");
++      vtn_push_nir_ssa(b, w[2], nir_fmulz(&b->nb, vtn_get_nir_ssa(b, w[5]), vtn_get_nir_ssa(b, w[6])));
++      return true;
++   }
+    case 9: {
+       /* WorkgroupIndex(): the flat workgroup index, which the mesh stage gets as one value on GFX10.3 and would
+        * otherwise split into WorkgroupId with divisions by NumWorkgroups for the shader to multiply back together */

@@ -40,6 +40,9 @@ hardware instruction for its own ray tracing, from the NIR intrinsic `bvh64_inte
 | 7 | `void BufferStore(data, uvec4 V#, voffset, soffset, vindex, const base, const access)` | `store_buffer_amd` |
 | 8 | `uintN SBufferLoad(uvec4 V#, uint byte offset)` | `load_ubo` on the V#, `s_buffer_load_dword*` when uniform |
 | 9 | `uint WorkgroupIndex()` (`bootytrap-mesh-index.patch`, `rdna2spirv2 --ms-workgroup-index`) | `load_workgroup_index`: the mesh stage's linear group index, without the divisions RADV uses to make WorkgroupId from it |
+| 10 | `void BufferStoreFormat(data, uvec4 V#, voffset, soffset, vindex, const base, const access, const channels)` (`bootytrap-format-buffers.patch`) | `store_buffer_amd` with `ACCESS_USES_FORMAT_AMD`; ACO picks `buffer_store_format_*` (`_d16_*` for 16-bit data) and does not split it. access bit 1 = d16: the data is dwords of two 16-bit values, low first |
+| 11 | `uintN BufferLoadFormatD16(uvec4 V#, voffset, soffset, vindex, const base, const access, const channels)` (`bootytrap-format-buffers.patch`) | a 16-bit `load_buffer_amd` with `ACCESS_USES_FORMAT_AMD` (`buffer_load_format_d16_*`), repacked into dwords of two (an odd last one in the low half) |
+| 12 | `float MulLegacy(float a, float b)` (`bootytrap-mul-legacy.patch`) | `fmulz` (`v_mul_legacy_f32`): +0 when either operand is +-0, else a * b |
 
 `rdna2spirv2 --bvh-native` emits that call with the console's own operands (descriptor, node pointer, ray), so the
 game's BVH data and builder stay as they are and only the node test moves onto the GPU's ray accelerators. spirv-val

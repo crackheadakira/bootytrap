@@ -38,10 +38,17 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
         "v_cvt_pkrtz_f16_f32" => (|| {
             let (ua, ub) = (l.src_bits(v, 0)?, l.src_bits(v, 1)?);
             let (a, b) = (l.tof(ua), l.tof(ub));
-            let (lo, hi) = (l.f16_bits(a, true), l.f16_bits(b, true));
-            let k16 = l.u(16);
-            let hi = l.uop(Op::ShiftLeftLogical, &[hi, k16]);
-            let r = l.uop(Op::BitwiseOr, &[lo, hi]);
+            let constant = l.m.constant_value(ua).is_some() && l.m.constant_value(ub).is_some();
+            let r = if super::native(super::Native::F16Pack) && !constant {
+                let v2 = l.m.vector(l.t.float, 2);
+                let pair = l.op(Op::CompositeConstruct, v2, &[a, b]);
+                l.ext(l.t.uint, Glsl::PackHalf2x16, &[pair])
+            } else {
+                let (lo, hi) = (l.f16_bits(a, true), l.f16_bits(b, true));
+                let k16 = l.u(16);
+                let hi = l.uop(Op::ShiftLeftLogical, &[hi, k16]);
+                l.uop(Op::BitwiseOr, &[lo, hi])
+            };
             l.write_v(w, 0, r)?;
             if let (None | Some(Bool::TRUE), None, Some(Operand::Vector { reg, .. })) =
                 (w.guard, v.sdwa, v.dst)

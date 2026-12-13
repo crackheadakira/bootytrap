@@ -22,6 +22,8 @@ pub const PATCHES: &[&str] = &[
     "bootytrap-aco-precise.patch",
     "bootytrap-mesh-index.patch",
     "bootytrap-capture-replay-low-va.patch",
+    "bootytrap-format-buffers.patch",
+    "bootytrap-mul-legacy.patch",
 ];
 /// RADV alone: no GL, no gallium, no LLVM.
 pub const MESON_OPTIONS: &[&str] = &[

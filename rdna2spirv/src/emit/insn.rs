@@ -1597,6 +1597,14 @@ impl Lower<'_> {
             let m = self.fop(Op::FMul, &[x, x]);
             return self.flush_f32(m);
         }
+        // the patched driver's own legacy multiply (fmulz): one instruction for every other form
+        if super::native_buffers() && self.emu.is_none() {
+            let (a, b) = (self.tof(ab), self.tof(bb));
+            let (a, b) = (self.flush_f32(a), self.flush_f32(b));
+            let set = self.bootytrap_set();
+            let m = self.op(Op::ExtInst, self.t.float, &[set, super::bvh::MUL_LEGACY, a, b]);
+            return self.flush_f32(m);
+        }
         let bits = |l: &Self, x: Id| {
             l.m.typed_constant(x).filter(|c| c.0 == l.t.uint || c.0 == l.t.float).map(|c| c.1)
         };
