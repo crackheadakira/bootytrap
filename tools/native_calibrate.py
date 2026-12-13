@@ -24,6 +24,8 @@ clang/lld and render node (BOOTYTRAP_HW_DRM_NODE, docs/oracle_diff.md), and the 
 test could not be built or run (that feature then counts as not native).
 """
 import argparse
+import struct
+import re
 import array
 import importlib.util
 import json
@@ -34,6 +36,51 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def make_dxbc(chunks):
+    """A minimal DXBC container from (fourcc, payload) pairs (formerly scripts/run_gpu_tests.py)"""
+    n = len(chunks)
+    hdr_size = 32 + 4 * n
+    offsets = []
+    body = bytearray()
+    for tag, payload in chunks:
+        offsets.append(hdr_size + len(body))
+        body += tag + struct.pack("<I", len(payload)) + payload
+    hdr = bytearray(b"DXBC") + bytes(16) + struct.pack("<III", 1, hdr_size + len(body), n)
+    for off in offsets:
+        hdr += struct.pack("<I", off)
+    return bytes(hdr) + bytes(body)
+
+
+def assemble_to_s(llvm_mc, asm_path, s_path, name):
+    """Raw RDNA2 assembly as a listing the translator reads: llvm-mc -show-encoding, the encoding lines kept
+    (formerly scripts/run_gpu_tests.py)"""
+    with open(asm_path, encoding="utf-8") as source:
+        raw = source.read()
+    cmd = [llvm_mc, "-triple=amdgcn--amdpal", "-mcpu=gfx1013"]
+    for ln in raw.splitlines():
+        t = ln.strip()
+        if not t:
+            continue
+        if not t.startswith(";"):
+            break
+        m = re.match(r";\s*mattr:\s*(\S+)", t)
+        if m:
+            cmd.append(f"-mattr={m.group(1)}")
+            break
+    cmd.append("-show-encoding")
+    p = subprocess.run(cmd, input=raw, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"llvm-mc failed on {name}:\n{p.stderr}")
+    lines = [f"; {name}  code 0x0..0x0 (synthetic), gfx1013, 0 invalid words"]
+    for ln in p.stdout.splitlines():
+        if ln.startswith("\t.") or ln.strip().startswith("."):
+            continue
+        if ln.startswith("\t"):
+            lines.append(ln)
+    with open(s_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 def load(name, path):
@@ -239,7 +286,6 @@ def main() -> int:
     ap.add_argument("--llvm-mc", default=os.environ.get("LLVM_MC", "llvm-mc"))
     ap.add_argument("--flags", default="--native-buffers", help="translator flags of the profile being calibrated")
     a = ap.parse_args()
-    rgt = load("rgt", os.path.join(ROOT, "scripts", "run_gpu_tests.py"))
     cf = load("compute_fixture", os.path.join(ROOT, "runtime", "test", "shaders", "compute_fixture.py"))
     lanes = max(a.lanes // HW_THREADS, 1) * HW_THREADS
     out_offset = lanes * 16
@@ -263,7 +309,7 @@ def main() -> int:
         with open(asm, "w") as f:
             f.write(program(body, out_offset))
         try:
-            rgt.assemble_to_s(a.llvm_mc, asm, os.path.join(a.work, "exact", "disasm", name + ".s"), name)
+            assemble_to_s(a.llvm_mc, asm, os.path.join(a.work, "exact", "disasm", name + ".s"), name)
         except Exception as e:
             print(f"{feat}: {label}: does not assemble: {str(e).strip().splitlines()[-1]}", file=sys.stderr)
             continue
@@ -272,7 +318,7 @@ def main() -> int:
             if vname != "exact":
                 shutil.copyfile(os.path.join(a.work, "exact", "disasm", name + ".s"), os.path.join(base, "disasm", name + ".s"))
             with open(os.path.join(base, name + ".dxbc"), "wb") as f:
-                f.write(rgt.make_dxbc([]))
+                f.write(make_dxbc([]))
             with open(os.path.join(base, "fssm", name + ".fssm"), "wb") as f:
                 f.write(cf.compute_header(asm))
         built[name] = (feat, label, kind)

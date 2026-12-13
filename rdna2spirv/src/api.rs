@@ -228,6 +228,8 @@ pub(crate) fn configured<T>(options: &Options, f: impl FnOnce() -> T) -> Result<
     if options.native_f16 {
         set_native(Native::F16Fma, true);
         set_native(Native::F16Convert, true);
+        // calibrated 12-13 on the RX 6750 XT against the exact lowering: 0 of 65,536 lanes differ
+        set_native(Native::F16Pack, true);
     }
     if options.native_float {
         set_native(Native::FloatRound, true);
