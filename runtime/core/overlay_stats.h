@@ -215,6 +215,23 @@ inline void compile_finished(std::uint64_t id) {
         return;
     }
 }
+// Pipelines compiling now, and the compile pool's backlog: what the presenter's holding frames wait out
+// (vulkan_present.h hold_frame) and name in their banner
+struct CompileActivity {
+    std::size_t running = 0;
+    std::int64_t queued = 0;
+    bool any() const { return running || queued > 0; }
+};
+inline CompileActivity compile_activity() {
+    Compiles& c = compiles();
+    CompileActivity a;
+    {
+        std::lock_guard lock(c.mutex);
+        a.running = c.running.size() + std::size_t(c.pass_running);
+    }
+    a.queued = compile_queued.load(std::memory_order_relaxed);
+    return a;
+}
 inline void compile_pass_begin(std::uint64_t count) {
     Compiles& c = compiles();
     std::lock_guard lock(c.mutex);

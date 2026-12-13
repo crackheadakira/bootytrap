@@ -32,6 +32,8 @@
 #include "diag/debug_overlay.h"
 #include "diag/perf_overlay.h"
 #include "diag/gpu_kinds.h"
+#include "core/overlay_stats.h"
+#include "os/thread.h"
 
 // Use the original EXT spellings. They are aliases of the promoted KHR types and are available in older headers.
 #if defined(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) && defined(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
@@ -176,6 +178,7 @@ public:
     }
 
     ~VulkanPresenter() {
+        stop_holder();
         context_.holds().cancel_after(this);  // presents still queued behind held work are dropped
         auto& vk = context_.vk;
         const VkDevice device = context_.device();
@@ -360,6 +363,7 @@ public:
 
     VkResult submit(const ResourceBinding* binding, ResourceId source, bool vsync, const PresentRect* source_rect,
                     bool srgb, bool tear = false, const PresentPlanes* planes = nullptr) {
+        start_holder();
         wait_for_room();
         std::lock_guard lock(present_mutex_);
         // `binding` null and `planes` null: clear instead of blit; `planes`: compose them (`binding`, `source`,
@@ -402,6 +406,37 @@ private:
             if (should_abort()) return;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+    }
+
+    // The holding presenter. While pipelines compile, the game's presents are queued behind the batches held for them
+    // (queue_holds.h) or its submission thread compiles inline, and the window would show nothing new: a frozen game,
+    // to anyone watching. So while compiles run and nothing was shown for kHoldAfterMs, a thread of its own presents
+    // black frames with the overlays and a banner (hold_frame), ahead of the queued presents (a black frame shown
+    // before an older queued one does no harm). It only ever try-locks present_mutex_, so it never waits behind the
+    // game's presents, and never touches a game texture.
+    static constexpr std::int64_t kHoldAfterMs = 250;
+    void start_holder() {
+        if (holder_started_.exchange(true, std::memory_order_acq_rel)) return;
+        holder_ = std::thread([this] {
+            rt::os::name_this_thread("bt-present-hold");
+            while (!holder_stop_.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(33));
+                const std::int64_t idle_ms = (stats::now_ns() - shown_ns_.load(std::memory_order_relaxed)) / 1000000;
+                if (idle_ms >= kHoldAfterMs && stats::compile_activity().any()) hold_frame();
+            }
+        });
+    }
+    void stop_holder() {
+        holder_stop_.store(true, std::memory_order_release);
+        if (holder_.joinable()) holder_.join();
+    }
+    void hold_frame() {
+        std::unique_lock lock(present_mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || !ok_ || surface_lost_) return;
+        holding_now_ = true;
+        const VkResult r = submit_now(nullptr, ResourceId{}, vsync_, nullptr, swapchain_srgb_, false, nullptr);
+        holding_now_ = false;
+        if (r != VK_SUCCESS) BT_INFO_FIRST(4, "d3d12", "a holding frame (compiles running) failed: %d\n", int(r));
     }
 
     struct PendingPresent {
@@ -601,6 +636,7 @@ private:
         // is recreated next time, and the caller sees VK_SUCCESS, since its work was submitted.
         if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
             ++presented_;
+            shown_ns_.store(stats::now_ns(), std::memory_order_relaxed);
             if (planes) ++composed_;
             if (tearing) {
                 last_tore_ = true;
@@ -935,14 +971,25 @@ private:
         // the performance numbers: every frame with BOOTYTRAP_PERF_STATS, else only while the overlay is drawn; the
         // GPU-side collection (gpu_kinds.h, gpu_idle.h) follows
         const bool counting = perf_overlay::enabled() && (perf || perf_overlay::stats_on());
-        gpu_kinds::active.store(counting, std::memory_order_relaxed);
-        FrameMark;
-        if (counting) perf_overlay::update();
-        if (debug || perf) {
+        // A holding frame (hold_frame) is not one of the game's: the frame numbers keep the game's last
+        if (!holding_now_) {
+            gpu_kinds::active.store(counting, std::memory_order_relaxed);
+            FrameMark;
+            if (counting) perf_overlay::update();
+        }
+        if (debug || perf || holding_now_) {
             const OverlayDevice device{instance_, physical_, context_.device(), queue_family_, queue_,
                                        get_instance_, vkGetDeviceProcAddr_, &context_.submit_mutex()};
-            const OverlayFrame frame{images_[image], format_, extent_, std::uint32_t(images_.size()),
-                                     presented_.load(), hdr_active_, swapchains_made_};
+            OverlayFrame frame{images_[image], format_, extent_, std::uint32_t(images_.size()),
+                               presented_.load(), hdr_active_, swapchains_made_};
+            char banner[160];
+            if (holding_now_) {
+                const stats::CompileActivity a = stats::compile_activity();
+                std::snprintf(banner, sizeof banner,
+                              "Compiling shaders: %zu compiling, %lld waiting. The game continues when they are done.",
+                              a.running, static_cast<long long>(a.queued));
+                frame.banner = banner;
+            }
             overlay_.draw(device, commands, frame, debug, perf);
         }
 #endif
@@ -1321,6 +1368,11 @@ private:
     VkCommandPool pool_ = VK_NULL_HANDLE;
     std::uint64_t frame_index_ = 0;
     std::atomic<std::uint64_t> presented_{0};
+    // the holding presenter (start_holder): when a frame was last shown, whether this one is a holding frame
+    std::atomic<std::int64_t> shown_ns_{0};
+    bool holding_now_ = false;
+    std::atomic<bool> holder_started_{false}, holder_stop_{false};
+    std::thread holder_;
     std::uint64_t swapchains_made_ = 0;  // the overlay drops its views of the old swapchain's images
     bool vsync_ = true;
     bool stale_ = false;

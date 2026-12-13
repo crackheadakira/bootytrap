@@ -211,6 +211,16 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     ImGui::NewFrame();
     if (perf) perf_overlay::draw(frame);
     if (debug) draw_debug_window(frame, now, memory);
+    if (frame.banner) {
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.06f), ImGuiCond_Always,
+                                ImVec2(0.5f, 0.0f));
+        ImGui::SetNextWindowBgAlpha(0.85f);
+        ImGui::Begin("##compiling", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs);
+        ImGui::TextUnformatted(frame.banner);
+        ImGui::End();
+    }
     ImGui::Render();
 
     // ---- Recording ---------------------------------------------------------------------------------------------
