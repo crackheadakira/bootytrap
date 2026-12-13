@@ -51,14 +51,18 @@ impl GameField {
 
     /// The member's name made readable: "directionalShadowQuality" -> "Directional shadow quality".
     pub fn label(&self) -> String {
-        let name = &self.key()[self.section().len()..].trim_start_matches('.');
+        let name: Vec<char> = self.key()[self.section().len()..].trim_start_matches('.').chars().collect();
         let mut out = String::new();
-        for (i, c) in name.chars().enumerate() {
+        for (i, &c) in name.iter().enumerate() {
+            let prev_upper = i > 0 && name[i - 1].is_ascii_uppercase();
+            let next_lower = name.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
             if c == '.' {
                 out.push_str(" › ");
-            } else if c.is_ascii_uppercase() && i > 0 && !out.ends_with(' ') {
+            } else if c.is_ascii_uppercase() && i > 0 && !out.ends_with(' ') && !(prev_upper && !next_lower) {
+                // a new word; a run of capitals (LOD, TAA) is one word, kept as written
                 out.push(' ');
-                out.push(c.to_ascii_lowercase());
+                let acronym = next_lower && !prev_upper && name.get(i + 2).is_some_and(|n| n.is_ascii_uppercase());
+                out.push(if acronym || !next_lower { c } else { c.to_ascii_lowercase() });
             } else if i == 0 {
                 out.push(c.to_ascii_uppercase());
             } else {
