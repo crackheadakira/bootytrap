@@ -203,7 +203,9 @@ impl Lower<'_> {
     pub(super) fn word(&mut self, o: &Operand, d: u8) -> R<Id> {
         Ok(match *o {
             Operand::Scalar { code: NULL, .. } => self.u(0),
-            Operand::Scalar { code, .. } if let Some(c) = scalar_dword(code, d) => self.get(Reg::S(c)),
+            Operand::Scalar { code, .. } if let Some(c) = scalar_dword(code, d) => {
+                self.get(Reg::S(c))
+            }
             Operand::Scalar { .. } => return Err(()),
             Operand::Vector { reg, .. } => self.get(Reg::V(reg.checked_add(d).ok_or(())?)),
             Operand::Const(251) if d == 0 => {
@@ -653,7 +655,9 @@ fn sop32(
     // SOPK reads its destination as the first source
     let dst_word = |l: &mut Lower| -> R<Id> {
         match dst {
-            Some(Operand::Scalar { code, .. }) if scalar_dword(code, 0).is_some() => Ok(l.get(Reg::S(code))),
+            Some(Operand::Scalar { code, .. }) if scalar_dword(code, 0).is_some() => {
+                Ok(l.get(Reg::S(code)))
+            }
             _ => Err(()),
         }
     };
@@ -1326,7 +1330,8 @@ fn s_buffer_load(
 ) -> R {
     // --native-buffers: the hardware s_buffer_load (bounds by the hardware), 4 dwords per call at most. Not where the
     // waves share memory: the scalar cache would not see the other waves' stores, the emulation's volatile loads do
-    if super::native_buffers() && l.emu.is_none() && !l.waves_share_memory && !lane_descriptor(base) {
+    if super::native_buffers() && l.emu.is_none() && !l.waves_share_memory && !lane_descriptor(base)
+    {
         let desc = l.native_vsharp(base)?;
         // soffset and the immediate are each truncated to a dword before they are added, and a sum past 32 bits is
         // past every bound (cs_smem_bounds, cs_smem_stride_align, cs_smem_sconst_off: measured on gfx1030/gfx1036)
@@ -2848,7 +2853,11 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
                 (Some(a), Some(b)) => Some(std::array::from_fn(|i| {
                     let i = i as u32;
                     let sel = if i & 8 != 0 { b } else { a };
-                    let row = if name == "v_permlanex16_b32" { (i & 16) ^ 16 } else { i & 16 };
+                    let row = if name == "v_permlanex16_b32" {
+                        (i & 16) ^ 16
+                    } else {
+                        i & 16
+                    };
                     row | ((sel >> ((i & 7) * 4)) & 15)
                 })),
                 _ => None,
@@ -2973,12 +2982,6 @@ impl Lower<'_> {
         self.select_u(has_lo, l0, from_hi)
     }
 
-    /// Another lane's `x` and whether that lane gives it: on in EXEC (the guard), or with FI running here at all; a
-    /// lane that gives nothing is read as this one, a shuffle from a lane not running being undefined
-    fn cross_read(&mut self, x: Id, src: Id, fi: bool, w: &V) -> (Id, Id) {
-        self.cross_read_guard(x, src, fi, w.guard)
-    }
-
     pub(super) fn cross_read_guard(
         &mut self,
         x: Id,
@@ -3001,7 +3004,14 @@ impl Lower<'_> {
 
     /// cross_read with the source lane a compile-time pattern too: `lanes` gives each lane of a 32-lane group its
     /// source (bit 5 kept), and a bitwise pattern reads through lane_pattern instead of a shuffle by index
-    fn cross_read_lanes(&mut self, x: Id, src: Id, lanes: Option<[u32; 32]>, fi: bool, w: &V) -> (Id, Id) {
+    fn cross_read_lanes(
+        &mut self,
+        x: Id,
+        src: Id,
+        lanes: Option<[u32; 32]>,
+        fi: bool,
+        w: &V,
+    ) -> (Id, Id) {
         self.cross_read_lanes_guard(x, src, lanes, fi, w.guard)
     }
 
@@ -3013,9 +3023,9 @@ impl Lower<'_> {
         fi: bool,
         guard: Option<Bool>,
     ) -> (Id, Id) {
-        let pattern = lanes.and_then(|t| bitwise_pattern(&t)).filter(|_| {
-            self.emu.is_none() && super::native(super::Native::LanePattern)
-        });
+        let pattern = lanes
+            .and_then(|t| bitwise_pattern(&t))
+            .filter(|_| self.emu.is_none() && super::native(super::Native::LanePattern));
         let Some(p) = pattern else {
             return self.cross_read_guard(x, src, fi, guard);
         };
@@ -3080,7 +3090,11 @@ fn bitwise_pattern(lanes: &[u32; 32]) -> Option<(u32, u32, u32)> {
         let bit = |i: usize| (lanes[i] >> b) & 1;
         let (mut from0, mut from1) = (None, None);
         for i in 0..32 {
-            let slot = if (i >> b) & 1 == 0 { &mut from0 } else { &mut from1 };
+            let slot = if (i >> b) & 1 == 0 {
+                &mut from0
+            } else {
+                &mut from1
+            };
             match *slot {
                 None => *slot = Some(bit(i)),
                 Some(v) if v != bit(i) => return None,
