@@ -123,6 +123,12 @@ pub fn entry(path: &str, src: &Source, e: &Emitted, meta: Map<String, Value>) ->
     put("stage", json!(src.stage));
     put("wave64", json!(src.wave64));
     put("control_flow", json!(info.control_flow));
+    if let Some(r) = info.dispatch_reason {
+        put("dispatch_reason", json!(r));
+        if !info.dispatch_edges.is_empty() {
+            put("dispatch_edges", json!(info.dispatch_edges));
+        }
+    }
     put(
         "fma",
         json!(match crate::emit::fma_mode() {

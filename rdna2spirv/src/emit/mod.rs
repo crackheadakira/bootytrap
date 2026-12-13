@@ -61,6 +61,12 @@ pub struct Info {
     /// Lanes past the thread counts in push dwords 36..38 return at entry: a DispatchX with USE_THREAD_DIMENSIONS runs
     /// its last groups partial
     pub thread_limit: bool,
+    /// Why the program is in the block-number form (control_flow "dispatch loop"): "violations" (edges the
+    /// structurizer left, in dispatch_edges), "validator" (spirv-val refused the natural form), "several-exits" or
+    /// "console-region"
+    pub dispatch_reason: Option<&'static str>,
+    /// With "violations": the edges left, (from, to) block pairs, the first 16
+    pub dispatch_edges: Vec<(usize, usize)>,
 }
 
 // How v_fma_* round once: GLSL Fma (a driver may round twice), OpFmaKHR (VK_KHR_shader_fma) or emulated from
@@ -356,17 +362,26 @@ pub fn translate_built(
             &sizes,
             &joins::path_joins(program, s),
         )?;
-        if !FORCE_NUMBERED.with(|f| f.get()) && crate::structurize::violations(&g).is_empty() {
+        let bad = crate::structurize::violations(&g);
+        let forced = FORCE_NUMBERED.with(|f| f.get());
+        let mut reason = if forced { "validator" } else { "violations" };
+        if !forced && bad.is_empty() {
             // A mesh program or a POPS interlock needs its one exit, which the block-number form has
             match compute::compute_module(src, program, s, Some(&g), None, &[]) {
-                Err(e) if e.contains("several exits") => {}
+                Err(e) if e.contains("several exits") => reason = "several-exits",
                 r => return r,
             }
         }
         let terms = crate::structurize::lane_terms(program.blocks.len(), s)?;
         let succ: Vec<Vec<usize>> = terms.iter().map(|x| x.succ()).collect();
         let items = crate::cfg_structure::structure(&succ).ok_or("irreducible")?;
-        compute::compute_module(src, program, s, None, Some((&terms, &items)), &[])
+        compute::compute_module(src, program, s, None, Some((&terms, &items)), &[]).map(|mut e| {
+            e.info.dispatch_reason = Some(reason);
+            if reason == "violations" {
+                e.info.dispatch_edges = bad.iter().take(16).map(|&(a, b, _)| (a, b)).collect();
+            }
+            e
+        })
     })();
     match lane {
         // A whole-wave section the per-lane form can't express: the console wave's own control flow around it
@@ -386,6 +401,10 @@ pub fn translate_built(
                         eprintln!("{}: region failed: {r}", src.name);
                     }
                     console(src, program, s, &vec![true; program.blocks.len()])
+                })
+                .map(|mut m| {
+                    m.info.dispatch_reason = Some("console-region");
+                    m
                 })
                 .map_err(|c| format!("{e}; console: {c}"))
         }
