@@ -92,6 +92,13 @@ void* gpu_coherent_alloc(std::size_t bytes);
 // persistent CPU/GPU slab backing. Callers keep CPU and GPU allocation regions separate.
 void* reserve_stream_arena(std::size_t bytes, std::uint64_t window_size);
 bool back_stream_arena(std::uint64_t va, std::size_t bytes, SlabPlacement placement);
+// Bytes back_stream_arena has backed so far, by placement (backing is kept for reuse, never given back)
+void stream_arena_backed(std::uint64_t& vram, std::uint64_t& gtt);
+// Gives back the backing of [va, va + bytes) (64 KiB aligned): the CPU alias ends, the slab pages are free for the next
+// backing, the window unbinds them. `placement` is the one they were backed with (its counter goes down).
+bool unback_stream_arena(std::uint64_t va, std::size_t bytes, SlabPlacement placement);
+// The pager's arena: slab_backed counts all of it as slab memory, as its pages are bound only while the title maps them
+void set_stream_arena(std::uint64_t va, std::uint64_t bytes);
 // Pool pages with memory now (BOOTYTRAP_POOL_SLABS), in 64 KiB pages
 void pool_backed_pages(std::uint64_t& vram, std::uint64_t& gtt);
 

@@ -135,14 +135,37 @@ images are backed (one memory per image would lose it).
 
 ## Bootytrap prototype
 
-`BOOTYTRAP_STREAM_PAGER=1` selects an experimental port for the verified 1.0.2.1 title build. Both title windows
-publish the same arena address. CPU and GPU allocations use separate regions backed on demand by GTT and VRAM
-slabs. The runtime keeps slab backing at the same address for reuse. The allocator tracks 64 KiB buddy blocks,
-4 KiB slots, resource-map trims, and standalone stream-heap allocations. It holds retired ranges until queued
-DirectStorage memory reads and writes and the recorded GPU retirement ticket have completed.
+`BOOTYTRAP_STREAM_PAGER=1` (off by default) replaces the title's streaming pager for the verified 1.0.2.1 build. Its
+point is frame time: the stock path's slot-31 page maps are window remaps (`idle remap` in the perf line, ~16% of the
+GPU's time in the city on 12-12). Both title windows publish one arena (24 GiB, the title's prereserved window);
+the CPU half holds resource maps' virtual segments, the GPU half their physical segments and the block allocator's
+ranges. 64 KiB buddy blocks, 4 KiB slots, retired ranges held until their GPU ticket and DirectStorage are done.
 
-The prototype keeps the title's shared-memory texture readback path and uses Bootytrap's existing Vulkan slab
-and texture paths. Long streaming runs and RT crash reproduction still need validation before changing the default.
+Hooks (`memory/stream_pager.cpp`): init, alloc/free resource map, span encode (0: no page lists), the block
+allocator and block free, range alloc (0x43c4830), the page command (`TexStream_QueuePages`, 0x28cb9b0) and range
+busy (0x4fd2870, false). A static audit against PengVIn's set (12-13) found every reader of the stock pager's state
+hooked, reached only from hooked code, or behind the page-list probe and span encode both answering 0. The tiny
+slab needs no hooks here: it takes its 4 KiB pages through alloc map and gives them back through free map
+(PengVIn hooks it only because it replaces the slab's own allocation call).
+
+What it has to match:
+
+- **Memory.** The stock block allocator hands out address space; pages come only with kind-2 page commands (the
+  mip streamer maps exactly the levels it loads) and go with kind 5. So block ranges are not backed at allocation:
+  kind 2 backs them (VRAM up to `STREAM_PAGER_VRAM_MB`, default 2048, then GTT), kind 5 makes them cache, and the
+  oldest cache goes back to the slabs past `STREAM_PAGER_CACHE_MB` (default 512). Resource maps get no page
+  commands and are backed (and zeroed) at allocation. A freed map's pages are never trimmed: the title still reads
+  objects in freed CPU segments (a trimmed one faulted at 0x144ec90ea).
+- **Placement.** Both groups of a resource map are CPU-mapped (kind 1, kind 0), so GTT as with `POOL_SLABS=roles`:
+  Bink reads its reference frames back from its physical segments (1-2 fps from VRAM).
+- **Accounting.** Pool use counts resource maps only (the stock `Stream_AllocResourcePages` adds, free subtracts);
+  the block allocator neither counts nor refuses, its callers count themselves (`FUN_14221c130`). Refusing a mip page
+  made `residency_update` map address 0 (a trap in `record_mapping`).
+- **The window.** Arena pages are bound while mapped and unbound otherwise, so `xmem::slab_backed` counts the whole
+  arena as slab memory: a partly backed texture range otherwise switched every submit to title-memory syncs.
+
+Same spot, 60 s holding still (12-14): 52-53 ms against 54 ms without it, `idle remap` 0, GPU 96-97% busy; stream
+memory 1.8 GiB VRAM + 2.9 GiB GTT against 1.2 + 2.5 GiB. A city A/B (where remaps cost most) is next.
 
 ## Next steps
 

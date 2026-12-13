@@ -2106,11 +2106,22 @@ bool unslabbed_gpu_memory() { return g_unslabbed_gpu.load(std::memory_order_acqu
 
 bool slabs_active() { return slabs_on(); }
 
+// The stream pager's arena (memory/stream_pager.cpp): its pages are bound as the title maps them and unbound
+// otherwise (the window follows through the page events), so none of it is ever copied, backed now or not
+std::atomic<std::uint64_t> g_stream_arena_first{0}, g_stream_arena_end{0};
+
+void set_stream_arena(std::uint64_t va, std::uint64_t bytes) {
+    g_stream_arena_first.store(va, std::memory_order_relaxed);
+    g_stream_arena_end.store(va + bytes, std::memory_order_release);
+}
+
 bool slab_backed(std::uint64_t va, std::uint64_t size) {
     if (!size || !g_slabs.allocate) return false;
+    if (size > UINT64_MAX - va) return false;
+    const auto arena_end = g_stream_arena_end.load(std::memory_order_acquire);
+    if (arena_end && va >= g_stream_arena_first.load(std::memory_order_relaxed) && va + size <= arena_end) return true;
     physical::State& s = physical::state();
     const physical::Locked lock(s);
-    if (size > UINT64_MAX - va) return false;
     const auto end = va + size;
     for (uintptr_t page = uintptr_t(va) & ~(uintptr_t(physical::kPage) - 1); page < end;) {
         if (auto r = s.private_runs.upper_bound(page); r != s.private_runs.begin()) {
@@ -2485,6 +2496,13 @@ void* reserve_stream_arena(std::size_t bytes, std::uint64_t window_size) {
     return arena;
 }
 
+std::atomic<std::uint64_t> g_stream_backed[2]{};
+
+void stream_arena_backed(std::uint64_t& vram, std::uint64_t& gtt) {
+    vram = g_stream_backed[0].load(std::memory_order_relaxed);
+    gtt = g_stream_backed[1].load(std::memory_order_relaxed);
+}
+
 bool back_stream_arena(std::uint64_t va, std::size_t bytes, SlabPlacement placement) {
     if (!slabs_on() || !bytes || va % physical::kPage || bytes % physical::kPage || bytes > UINT64_MAX - va)
         return false;
@@ -2511,12 +2529,46 @@ bool back_stream_arena(std::uint64_t va, std::size_t bytes, SlabPlacement placem
             return false;
         }
         std::memset(address, 0, gap_end - at);
+        g_stream_backed[placement == SlabPlacement::vram ? 0 : 1].fetch_add(gap_end - at, std::memory_order_relaxed);
         s.private_runs.emplace(at, run);
         if (s.gpu_listening)
             for (std::uint64_t off = 0; off < run.bytes; off += physical::kPage)
                 s.gpu_events.push_back({at + off, reinterpret_cast<void*>(run.memory), run.offset + off, true});
         at = gap_end;
     }
+    return true;
+}
+
+bool unback_stream_arena(std::uint64_t va, std::size_t bytes, SlabPlacement placement) {
+    if (!slabs_on() || !bytes || va % physical::kPage || bytes % physical::kPage || bytes > UINT64_MAX - va)
+        return false;
+    const CommitStateChange commit_state_change;
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    const auto end = va + bytes;
+    auto r = s.private_runs.upper_bound(va);
+    if (r != s.private_runs.begin()) --r;
+    std::uint64_t freed = 0;
+    while (r != s.private_runs.end() && r->first < end) {
+        const std::uint64_t base = r->first;
+        const SlabRun run = r->second;
+        const std::uint64_t run_end = base + run.bytes;
+        if (run_end <= va) {
+            ++r;
+            continue;
+        }
+        const auto from = std::max<std::uint64_t>(base, va), to = std::min<std::uint64_t>(run_end, end);
+        if (!g_slabs.unmap(run.memory, reinterpret_cast<void*>(from), to - from)) return false;
+        g_slabs.free({run.memory, run.offset + (from - base), to - from});
+        if (s.gpu_listening)
+            for (auto at = from; at < to; at += physical::kPage) s.gpu_events.push_back({at, nullptr, 0, true});
+        r = s.private_runs.erase(r);
+        if (from > base) s.private_runs.emplace(base, SlabRun{run.memory, run.offset, from - base});
+        if (run_end > to) r = s.private_runs.emplace(to, SlabRun{run.memory, run.offset + (to - base), run_end - to}).first;
+        freed += to - from;
+    }
+    auto& counter = g_stream_backed[placement == SlabPlacement::vram ? 0 : 1];
+    counter.fetch_sub(std::min(freed, counter.load(std::memory_order_relaxed)), std::memory_order_relaxed);
     return true;
 }
 

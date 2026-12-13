@@ -149,6 +149,12 @@ public:
     }
 
     std::size_t committed_bytes() const { return committed_; }
+    std::size_t retired_count() const { return retired_.size(); }
+    std::size_t retired_bytes() const {
+        std::size_t n = 0;
+        for (const auto& r : retired_) n += r.block.span;
+        return n;
+    }
 
 private:
     static constexpr auto slots_per_page = page_bytes / slot_bytes;
