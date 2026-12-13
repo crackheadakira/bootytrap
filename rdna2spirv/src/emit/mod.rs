@@ -65,8 +65,9 @@ pub struct Info {
     /// structurizer left, in dispatch_edges), "validator" (spirv-val refused the natural form), "several-exits" or
     /// "console-region"
     pub dispatch_reason: Option<&'static str>,
-    /// With "violations": the edges left, (from, to) block pairs, the first 16
-    pub dispatch_edges: Vec<(usize, usize)>,
+    /// With "violations": the edges left as (selection header, edge source, edge target) in the structurizer's
+    /// graph numbering, the first 16
+    pub dispatch_edges: Vec<(usize, usize, usize)>,
 }
 
 // How v_fma_* round once: GLSL Fma (a driver may round twice), OpFmaKHR (VK_KHR_shader_fma) or emulated from
@@ -378,7 +379,7 @@ pub fn translate_built(
         compute::compute_module(src, program, s, None, Some((&terms, &items)), &[]).map(|mut e| {
             e.info.dispatch_reason = Some(reason);
             if reason == "violations" {
-                e.info.dispatch_edges = bad.iter().take(16).map(|&(a, b, _)| (a, b)).collect();
+                e.info.dispatch_edges = bad.iter().take(16).copied().collect();
             }
             e
         })
