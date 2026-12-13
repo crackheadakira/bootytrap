@@ -21,7 +21,9 @@ pub const PATCHES: &[&str] = &[
     "bootytrap-raw-descriptors.patch",
     "bootytrap-aco-precise.patch",
     "bootytrap-mesh-index.patch",
-    "bootytrap-capture-replay-low-va.patch",
+    // not bootytrap-capture-replay-low-va.patch: it is for the rdc_frame replay driver only. It turns off RADV's bit-46
+    // sparse alias for capture-replay buffers, which the game's window is, and the console's 0xC000-form table
+    // pointers fault without it (12-13, the first boot after it was installed)
     "bootytrap-format-buffers.patch",
     "bootytrap-mul-legacy.patch",
 ];
