@@ -191,6 +191,7 @@ public:
         }
         swapchain_ = VK_NULL_HANDLE;
         release_capture();
+        release_held();
         composer_.reset();
         for (Frame& frame : frames_) {
             drop_views(frame);
@@ -955,8 +956,16 @@ private:
         detail::image_barrier(fn, commands, target_of(image), range, VK_IMAGE_LAYOUT_UNDEFINED,
                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
-        vkCmdClearColorImage_(commands, images_[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        if (holding_now_ && held_saved_) {
+            // the last game frame, not black (save_frame)
+            const VkImageCopy copy{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                   {0, 0, 0}, {held_extent_.width, held_extent_.height, 1}};
+            fn.copy_image(commands, held_image_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images_[image],
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        } else {
+            const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+            vkCmdClearColorImage_(commands, images_[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        }
         finish_image(commands, image);
         vk.vkEndCommandBuffer(commands);
     }
@@ -964,6 +973,7 @@ private:
     // The swapchain image is written (TRANSFER_DST): optionally copy it to the capture buffer, then hand it to
     // the presentation engine.
     void finish_image(VkCommandBuffer commands, std::uint32_t image) {
+        if (!holding_now_) save_frame(commands, image);
 #ifdef BOOTYTRAP_DEBUG_OVERLAY
         // Both read their hotkeys every present (they take its latched presses), shown or not
         const bool debug = DebugOverlay::enabled() && DebugOverlay::shown();
@@ -1029,6 +1039,95 @@ private:
         }
         detail::image_barrier(fn, commands, target_of(image), range, layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, access,
                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    }
+
+    // The last game frame, for the holding frames (hold_frame) to show instead of black: an image of the swapchain's
+    // format and size, which each game frame is copied into before its overlay is drawn. Without copy-source usage on
+    // the swapchain, or when the image cannot be made, holding frames are black.
+    void make_held_image() {
+        release_held();
+        if (!swapchain_copy_src_ || !extent_.width || !extent_.height) return;
+        auto& vk = context_.vk;
+        const VkDevice device = context_.device();
+        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        info.imageType = VK_IMAGE_TYPE_2D;
+        info.format = format_;
+        info.extent = {extent_.width, extent_.height, 1};
+        info.mipLevels = 1;
+        info.arrayLayers = 1;
+        info.samples = VK_SAMPLE_COUNT_1_BIT;
+        info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vk.vkCreateImage(device, &info, nullptr, &held_image_) != VK_SUCCESS) {
+            held_image_ = VK_NULL_HANDLE;
+            return;
+        }
+        VkMemoryRequirements requirements{};
+        vk.vkGetImageMemoryRequirements(device, held_image_, &requirements);
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties_(physical_, &memory);
+        const std::uint32_t type =
+            first_memory_type(memory, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocate.allocationSize = requirements.size;
+        allocate.memoryTypeIndex = type;
+        if (type == UINT32_MAX || vk.vkAllocateMemory(device, &allocate, nullptr, &held_memory_) != VK_SUCCESS ||
+            vk.vkBindImageMemory(device, held_image_, held_memory_, 0) != VK_SUCCESS) {
+            release_held();
+            return;
+        }
+        held_extent_ = extent_;
+    }
+
+    // An in-flight frame may still copy into or out of it: only after the queue is idle
+    void release_held() {
+        if (!held_image_ && !held_memory_) return;
+        auto& vk = context_.vk;
+        const VkDevice device = context_.device();
+        {
+            std::lock_guard lock(context_.submit_mutex());
+            vk.vkQueueWaitIdle(queue_);
+        }
+        if (held_image_) vk.vkDestroyImage(device, held_image_, nullptr);
+        if (held_memory_) vk.vkFreeMemory(device, held_memory_, nullptr);
+        held_image_ = VK_NULL_HANDLE;
+        held_memory_ = VK_NULL_HANDLE;
+        held_saved_ = false;
+    }
+
+    // The swapchain image (TRANSFER_DST, the game's frame on it) copied into the held image, and back to TRANSFER_DST
+    void save_frame(VkCommandBuffer commands, std::uint32_t image) {
+        if (!held_image_ || held_extent_.width != extent_.width || held_extent_.height != extent_.height) return;
+        const ReplayFunctions& fn = context_.replay_;
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        ResourceBinding held{};
+        held.image = held_image_;
+        held.format = format_;
+        held.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+        detail::image_barrier(fn, commands, target_of(image), range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        detail::image_barrier(fn, commands, held, range,
+                              held_saved_ ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT);
+        const VkImageCopy copy{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                               {0, 0, 0}, {extent_.width, extent_.height, 1}};
+        fn.copy_image(commands, images_[image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, held_image_,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        detail::image_barrier(fn, commands, held, range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT);
+        detail::image_barrier(fn, commands, target_of(image), range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT);
+        held_saved_ = true;
     }
 
     // (Re)creates the capture buffer for the current swapchain size: host visible, coherent, persistently mapped.
@@ -1119,6 +1218,9 @@ private:
         VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         if (capture_) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         if ((caps.supportedUsageFlags & usage) != usage) return false;
+        // The last game frame is copied out of each image for the holding frames (save_frame), where the surface lets it
+        if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        swapchain_copy_src_ = (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
         // Not used by the presenter itself (it blits or copies into the images), but overlays that hook the swapchain
         // draw their own frame into its images through a framebuffer, which needs COLOR_ATTACHMENT: without it
         // Bandicam's VK_LAYER_bandicam_helper builds framebuffers and image views on images that don't allow it
@@ -1269,6 +1371,7 @@ private:
                                     format_ == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
             if (!four_bytes || !make_capture_buffer()) return false;
         }
+        make_held_image();
         vsync_ = vsync;
         swapchain_srgb_ = srgb;
         swapchain_hdr_req_ = hdr;
@@ -1371,6 +1474,12 @@ private:
     // the holding presenter (start_holder): when a frame was last shown, whether this one is a holding frame
     std::atomic<std::int64_t> shown_ns_{0};
     bool holding_now_ = false;
+    // the last game frame (make_held_image, save_frame): what a holding frame shows
+    bool swapchain_copy_src_ = false;
+    VkImage held_image_ = VK_NULL_HANDLE;
+    VkDeviceMemory held_memory_ = VK_NULL_HANDLE;
+    VkExtent2D held_extent_{};
+    bool held_saved_ = false;
     std::atomic<bool> holder_started_{false}, holder_stop_{false};
     std::thread holder_;
     std::uint64_t swapchains_made_ = 0;  // the overlay drops its views of the old swapchain's images
