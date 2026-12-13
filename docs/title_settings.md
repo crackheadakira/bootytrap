@@ -108,7 +108,13 @@ Read but unnamed:
 - `video` `0x7c9e4cac`, `0xe6667002` and `0xf4df495e` (a refresh rate's numerator and denominator) look like the
   console's display output, display mode and refresh rate.
 
-`settings_needs_restart` names the members whose change needs a restart:
+"Restart" is a renderer reset in the running game, not a process restart. `settings_mgr_set` keeps such a block in
+`restart_pending` and calls slot +0x98 of the reset object at global 0x1475DE450 (vtable 0x1461ECC90), which sets
+the flag 0x1475DE420. At the next render-thread sync point (slot +0x80, 0x142473560) the flag runs the registered reset
+callbacks (table 0x1475DDC38, 0x20 bytes each) and `Transient_RebuildViews`, and
+`settings_mgr_apply_restart_pending` (manager vtable +0xA8, not yet traced to one of those callbacks) applies the
+block. `settings_needs_restart` names the
+members whose change needs that reset:
 - `video`: the display mode, resolution, refresh rate, `vSync` and `tripleBuffered`;
 - `graphics`: `taa`, `fsrQuality`, ambient lighting, global illumination, anisotropic filtering, both shadow
   qualities, reflections, mirrors, subsurface scattering, hair, `hdr`;
