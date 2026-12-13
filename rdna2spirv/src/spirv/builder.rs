@@ -47,6 +47,8 @@ pub struct Module {
     globals: Vec<u32>,
     pub code: Vec<u32>,
     interned: HashMap<Key, Id>,
+    // an interned 32-bit or bool constant's type and bits (true 1, false 0), by its id
+    constants: HashMap<Id, (Id, u32)>,
     block_bitcasts: HashMap<(Id, Id), Id>,
     block_expressions: HashMap<Expression, Id>,
     block_label: Id,
@@ -199,6 +201,15 @@ impl Module {
             ops.extend_from_slice(operands);
         }
         words(&mut self.globals, opcode, &ops);
+        match key {
+            Key::Constant(ty, v) => {
+                self.constants.insert(id, (ty, v));
+            }
+            Key::True | Key::False => {
+                self.constants.insert(id, (operands[0], u32::from(key == Key::True)));
+            }
+            _ => {}
+        }
         self.interned.insert(key, id);
         id
     }
@@ -258,10 +269,18 @@ impl Module {
 
     // The value of a 32-bit constant made by `constant`, None for any other id
     pub fn constant_value(&self, id: Id) -> Option<u32> {
-        self.interned.iter().find_map(|(key, &k)| match key {
-            Key::Constant(_, v) if k == id => Some(*v),
-            _ => None,
-        })
+        self.typed_constant(id).filter(|c| Some(c.0) != self.interned.get(&Key::Bool).copied()).map(|c| c.1)
+    }
+
+    /// A 32-bit constant's type and bits
+    pub fn typed_constant(&self, id: Id) -> Option<(Id, u32)> {
+        self.constants.get(&id).copied()
+    }
+
+    /// A ConstantTrue or ConstantFalse
+    pub fn bool_value(&self, id: Id) -> Option<bool> {
+        let b = self.interned.get(&Key::Bool)?;
+        self.constants.get(&id).filter(|c| c.0 == *b).map(|c| c.1 != 0)
     }
 
     pub fn constant(&mut self, ty: Id, value: u32) -> Id {

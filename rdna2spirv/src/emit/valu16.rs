@@ -1213,8 +1213,10 @@ impl Lower<'_> {
     }
 
     pub(super) fn f16_to_f32(&mut self, h: Id) -> Id {
-        let pair = self.unpack_half2(h);
-        self.m.value(Op::CompositeExtract, self.t.float, &[pair, 0])
+        // the low half only (unpack_half2's first component, without converting the other)
+        let km = self.u(0xFFFF);
+        let lo = self.uop(Op::BitwiseAnd, &[h, km]);
+        self.half_to_f32(lo)
     }
 
     // v_fma_mix: op_sel_hi says which sources are f16 (op_sel then picks their half), neg_hi is the absolute value

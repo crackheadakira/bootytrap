@@ -1232,33 +1232,13 @@ pub(super) fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
     let Some(Operand::Scalar { code: dcode, .. }) = data else {
         return Err(());
     };
-    let wide = l.t.ulong;
-    let lo = l.word(&base, 0)?;
     let word1 = l.word(&base, 1)?;
-    let hi = if sbuf {
-        let m = l.u(0xFFFF);
-        l.uop(Op::BitwiseAnd, &[word1, m])
-    } else {
-        word1
-    };
-    let m = l.u(0xFFFF_FFFC);
-    let lo4 = l.uop(Op::BitwiseAnd, &[lo, m]);
-    let addr = join64(l, lo4, hi);
-    // A waterfall's per-lane address or descriptor (ir::waterfalls): the console wave loaded through it only for the
-    // lanes the loop served, those in EXEC (its v_cmpx is gone, so EXEC here is the loop's). Another lane holds a
-    // stale index, and the address or the V# it reads could be anywhere: it reads console VA 0, the sparse window, as
-    // a null descriptor does (test28: a vehicle resolve faulted through a V# based at 0xff_f8bb6000)
-    let addr = if lane_descriptor(&base) {
-        let on = l.exec_on();
-        let zero = l.ul(0);
-        l.op(Op::Select, wide, &[on, addr, zero])
-    } else {
-        addr
-    };
     if sbuf {
-        s_buffer_load(l, &base, soffset, offset as u32, addr, word1, dcode, n)?;
+        s_buffer_load(l, &base, soffset, offset as u32, word1, dcode, n)?;
         return l.desc_fill(dcode, n);
     }
+    let addr = smem_addr(l, &base, false)?;
+    let wide = l.t.ulong;
     let imm = i64::from(offset) & !3;
     let off64 = match soffset {
         Operand::Scalar { code: NULL, .. } => l.ul(imm as u64),
@@ -1318,12 +1298,37 @@ pub(super) fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
 
 // The operands are aligned separately. In dwords the sum of two u32 byte offsets and up to 16
 // dwords fits in u32, including accesses that cross the 4 GiB byte boundary.
+// The 64-bit address an s_load (`sbuf` false: the base pair) or an emulated s_buffer_load (the V#'s base) reads at
+fn smem_addr(l: &mut Lower, base: &Operand, sbuf: bool) -> R<Id> {
+    let lo = l.word(base, 0)?;
+    let word1 = l.word(base, 1)?;
+    let hi = if sbuf {
+        let m = l.u(0xFFFF);
+        l.uop(Op::BitwiseAnd, &[word1, m])
+    } else {
+        word1
+    };
+    let m = l.u(0xFFFF_FFFC);
+    let lo4 = l.uop(Op::BitwiseAnd, &[lo, m]);
+    let addr = join64(l, lo4, hi);
+    // A waterfall's per-lane address or descriptor (ir::waterfalls): the console wave loaded through it only for the
+    // lanes the loop served, those in EXEC (its v_cmpx is gone, so EXEC here is the loop's). Another lane holds a
+    // stale index, and the address or the V# it reads could be anywhere: it reads console VA 0, the sparse window, as
+    // a null descriptor does (test28: a vehicle resolve faulted through a V# based at 0xff_f8bb6000)
+    Ok(if lane_descriptor(base) {
+        let on = l.exec_on();
+        let zero = l.ul(0);
+        l.op(Op::Select, l.t.ulong, &[on, addr, zero])
+    } else {
+        addr
+    })
+}
+
 fn s_buffer_load(
     l: &mut Lower,
     base: &Operand,
     soffset: Operand,
     offset: u32,
-    addr: Id,
     word1: Id,
     dcode: u8,
     n: u8,
@@ -1374,7 +1379,7 @@ fn s_buffer_load(
                 l.write_s(dcode + c + i, x)?;
             }
         }
-        let _ = (addr, word1);
+        let _ = word1;
         return Ok(());
     }
     let k2 = l.u(2);
@@ -1417,6 +1422,7 @@ fn s_buffer_load(
     } else {
         null
     };
+    let addr = smem_addr(l, base, true)?;
     let zero_addr = l.ul(0);
     let va = l.op(Op::Select, l.t.ulong, &[null, zero_addr, addr]);
     let ptr = l.psb_words(va);
@@ -1580,6 +1586,47 @@ impl Lower<'_> {
     }
 
     // 0 times anything (inf, NaN) is 0, after the operand flush; the product flushed
+    /// v_mul_legacy_f32 of two operands as their bits (src_bits): a square and a constant operand exactly in fewer
+    /// instructions. The general form (legacy_mul) needs both |a| and |b| for Mesa's fmulz pattern, and those lose it
+    /// (the min or an abs folds away) and land on compare, min, multiply and select
+    pub(super) fn legacy_mul_bits(&mut self, ab: Id, bb: Id) -> Id {
+        // x * x is +0 for +-0 and keeps inf and NaN, as the legacy multiply does
+        if ab == bb {
+            let x = self.tof(ab);
+            let x = self.flush_f32(x);
+            let m = self.fop(Op::FMul, &[x, x]);
+            return self.flush_f32(m);
+        }
+        let bits = |l: &Self, x: Id| {
+            l.m.typed_constant(x).filter(|c| c.0 == l.t.uint || c.0 == l.t.float).map(|c| c.1)
+        };
+        let (k, xb) = match (bits(self, ab), bits(self, bb)) {
+            (Some(k), _) => (Some(k), bb),
+            (None, Some(k)) => (Some(k), ab),
+            _ => (None, ab),
+        };
+        if let Some(k) = k {
+            let exponent = (k >> 23) & 0xff;
+            // +-0 times anything is +0
+            if k & 0x7fff_ffff == 0 {
+                return self.fk(0.0);
+            }
+            // a normal, finite constant: only a zero x needs the legacy rule (its product's sign would be wrong)
+            if exponent != 0 && exponent != 0xff {
+                let x = self.tof(xb);
+                let x = self.flush_f32(x);
+                let c = self.m.constant(self.t.float, k);
+                let m = self.fop(Op::FMul, &[x, c]);
+                let m = self.flush_f32(m);
+                let z = self.fk(0.0);
+                let zero = self.bop(Op::FOrdEqual, &[x, z]);
+                return self.op(Op::Select, self.t.float, &[zero, z, m]);
+            }
+        }
+        let (a, b) = (self.tof(ab), self.tof(bb));
+        self.legacy_mul(a, b)
+    }
+
     pub(super) fn legacy_mul(&mut self, a: Id, b: Id) -> Id {
         let (a, b) = (self.flush_f32(a), self.flush_f32(b));
         let m = self.fop(Op::FMul, &[a, b]);
@@ -2053,8 +2100,8 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
         "v_subrev_f32" => f2(l, Op::FSub, true),
         "v_mul_f32" => f2(l, Op::FMul, false),
         "v_mul_legacy_f32" => {
-            let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
-            let r = l.legacy_mul(a, b);
+            let (a, b) = (l.src_bits(v, 0)?, l.src_bits(v, 1)?);
+            let r = l.legacy_mul_bits(a, b);
             let o = l.out_f(v, r);
             let o = l.tof(o);
             let mut r = l.flush_f32(o);
@@ -2124,7 +2171,8 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
         }
         "v_mac_f32" | "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mac_legacy_f32"
         | "v_mad_legacy_f32" => {
-            let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
+            let (ab, bb) = (l.src_bits(v, 0)?, l.src_bits(v, 1)?);
+            let (a, b) = (l.tof(ab), l.tof(bb));
             let (a, b) = (l.flush_f32(a), l.flush_f32(b));
             let c = if name.starts_with("v_mac") {
                 let Some(d) = v.dst else { return Err(()) };
@@ -2135,7 +2183,7 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             };
             let c = l.flush_f32(c);
             let p = if name.contains("legacy") {
-                l.legacy_mul(a, b)
+                l.legacy_mul_bits(ab, bb)
             } else {
                 let p = l.fop(Op::FMul, &[a, b]);
                 l.flush_f32(p)

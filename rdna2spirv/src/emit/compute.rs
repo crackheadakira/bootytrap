@@ -61,6 +61,8 @@ pub struct Lower<'a> {
     bootytrap: Option<Id>,
     amd_ballot: Option<Id>,
     heap_base: Option<Id>,
+    // heap_base's dwords, loaded beside it in the entry block
+    heap_words: Option<(Id, Id)>,
     regs: HashMap<Reg, Id>,
     rdna: Option<super::rdna::ScalarProof>,
     atoms: HashSet<Atom>,
@@ -391,6 +393,7 @@ pub fn compute_module(
         bootytrap: None,
         amd_ballot: None,
         heap_base: None,
+        heap_words: None,
         regs: HashMap::default(),
         rdna: (cs.is_some() && !emulate && super::rdna_profile()).then(Default::default),
         atoms,
@@ -895,10 +898,65 @@ impl Lower<'_> {
     }
 
     pub fn uop(&mut self, opcode: Op, args: &[Id]) -> Id {
+        if let Some(x) = self.fold_u(opcode, args) {
+            return x;
+        }
         self.m.value(opcode, self.t.uint, args)
     }
 
+    // A uint operation with constant operands, or with a constant that leaves the other operand as it is: its result
+    // without an instruction (NIR folds them too, but each one costs it time)
+    fn fold_u(&mut self, opcode: Op, args: &[Id]) -> Option<Id> {
+        let [a, b] = *args else { return None };
+        let k = |l: &Self, x: Id| l.m.typed_constant(x).filter(|c| c.0 == l.t.uint).map(|c| c.1);
+        let (ka, kb) = (k(self, a), k(self, b));
+        if let (Some(x), Some(y)) = (ka, kb) {
+            let r = match opcode {
+                Op::IAdd => x.wrapping_add(y),
+                Op::ISub => x.wrapping_sub(y),
+                Op::IMul => x.wrapping_mul(y),
+                Op::BitwiseAnd => x & y,
+                Op::BitwiseOr => x | y,
+                Op::BitwiseXor => x ^ y,
+                Op::ShiftLeftLogical if y < 32 => x << y,
+                Op::ShiftRightLogical if y < 32 => x >> y,
+                _ => return None,
+            };
+            return Some(self.u(r));
+        }
+        match (opcode, ka, kb) {
+            (Op::IAdd | Op::BitwiseOr | Op::BitwiseXor, Some(0), _) => Some(b),
+            (Op::IAdd | Op::ISub | Op::BitwiseOr | Op::BitwiseXor, _, Some(0)) => Some(a),
+            (Op::ShiftLeftLogical | Op::ShiftRightLogical | Op::ShiftRightArithmetic, _, Some(0)) => Some(a),
+            (Op::BitwiseAnd, Some(u32::MAX), _) | (Op::IMul, Some(1), _) => Some(b),
+            (Op::BitwiseAnd, _, Some(u32::MAX)) | (Op::IMul, _, Some(1)) => Some(a),
+            (Op::BitwiseAnd | Op::IMul, Some(0), _) | (Op::BitwiseAnd | Op::IMul, _, Some(0)) => Some(self.u(0)),
+            _ => None,
+        }
+    }
+
     pub fn bop(&mut self, opcode: Op, args: &[Id]) -> Id {
+        let k = |l: &Self, x: Id| l.m.bool_value(x);
+        match (opcode, args) {
+            (Op::LogicalAnd, &[a, b]) => match (k(self, a), k(self, b)) {
+                (Some(true), _) => return b,
+                (_, Some(true)) => return a,
+                (Some(false), _) | (_, Some(false)) => return self.bk(false),
+                _ => {}
+            },
+            (Op::LogicalOr, &[a, b]) => match (k(self, a), k(self, b)) {
+                (Some(false), _) => return b,
+                (_, Some(false)) => return a,
+                (Some(true), _) | (_, Some(true)) => return self.bk(true),
+                _ => {}
+            },
+            (Op::LogicalNot, &[a]) => {
+                if let Some(v) = k(self, a) {
+                    return self.bk(!v);
+                }
+            }
+            _ => {}
+        }
         self.m.value(opcode, self.t.bool, args)
     }
 
@@ -931,6 +989,12 @@ impl Lower<'_> {
     }
 
     pub fn select_u(&mut self, c: Id, a: Id, b: Id) -> Id {
+        match self.m.bool_value(c) {
+            Some(true) => return a,
+            Some(false) => return b,
+            None if a == b => return a,
+            None => {}
+        }
         self.m.value(Op::Select, self.t.uint, &[c, a, b])
     }
 
@@ -1292,6 +1356,9 @@ impl Lower<'_> {
 
     /// heap_base as its dwords (push words 1 and 2), for 32-bit address arithmetic with a carry
     pub fn heap_base_words(&mut self) -> (Id, Id) {
+        if let Some(w) = self.heap_words {
+            return w;
+        }
         let pc_uint = self.m.pointer(StorageClass::PushConstant, self.t.uint);
         let mut w = [0; 2];
         for (k, slot) in w.iter_mut().enumerate() {
@@ -1463,6 +1530,7 @@ impl Lower<'_> {
             .value(Op::CompositeConstruct, v2, &[words[0], words[1]]);
         let base = self.m.value(Op::Bitcast, self.t.ulong, &[pair]);
         self.heap_base = Some(base);
+        self.heap_words = Some((words[0], words[1]));
         if !self.join_preds.is_empty() {
             let none = self.u(u32::MAX);
             self.set(CAME_FROM, none);
