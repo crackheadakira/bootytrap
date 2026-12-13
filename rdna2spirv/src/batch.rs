@@ -138,7 +138,10 @@ fn one(
         return;
     }
     if let Some(dir) = cf {
-        match structurize::structurize(program.blocks.len(), &s) {
+        // as emission structures it: with block copies and the path joins, so what is left is what it falls back on
+        let sizes: Vec<usize> = program.blocks.iter().map(|b| b.insts.len()).collect();
+        let joins = emit::joins::path_joins(&program, &s);
+        match structurize::structurize_with_copies(program.blocks.len(), &s, &sizes, &joins) {
             Ok(g) => {
                 let bad = structurize::violations(&g);
                 let words = if bad.is_empty() {

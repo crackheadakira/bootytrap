@@ -8,7 +8,7 @@ mod geometry;
 mod global;
 mod image;
 mod insn;
-mod joins;
+pub(crate) mod joins;
 mod known;
 mod lds;
 mod mesh;
