@@ -70,17 +70,79 @@ its own presets, and `[game]` holds only what differs.
 
 ## Which settings do something
 
-The title reads its live settings through `settings_current_system` (RVA 0x504C1B0, the current block's system part,
-80 callers) and the graphics apply. A dataflow scan of those (the pointer and its copies, into callees two deep; the
-scan and its result are kept with the parser tree as `system_reads.{py,tsv}`) finds 78 system fields read. Nothing
-reads these: `graphics.graphicsQualityPreset`, `textureQuality`, `volumetricsQuality`, `waterQuality`, the two unnamed
-graphics members at +0x48/+0x4C, and in `advancedGraphics` `grassLod`, `hairGpuMemoryBudget`,
-`pedMaxTextureQuality`, `POMQuality`, `rtLODLightShadows`, `scatteringVolumeQuality`, `shadowLongShadows`,
-`sharpenIntensity`, `ssroSampleCount`, `terrainShadowQuality`, `waterReflectionSSR`, `waterSurfaceWaveSimQuality`,
-`mapMSAA`, `asyncComputeEnabled`, `transferQueuesEnabled`; `hdr`, `ai.*`, `audio.*` and `population.*` only go into a
-whole-part copy registered through a data table (0x143356B80), no gameplay code. A static scan can miss a read that
-bypasses the getter: a run that changes one of them is the last word. These are not written back to `settings.toml`
-and not offered in the Settings screen.
+The title reaches the current block through the settings service (global 0x14AAD3CE0): its vtable +0x48 (also called
+through service +8, devirtualized to 0x145073A10) returns the block, and `settings_current_system` (RVA 0x504C1B0,
+with thunks at 0x143285ED0 and 0x145A2A010) returns its system part. Many callers inline that call. The graphics apply
+(`settings_graphics_apply`, 0x1422434A0) takes the system part and passes each value on to the renderer.
+
+The scan (2026-12-13, `reads.py` and `report.py`, kept with the parser tree; the result is `report.tsv`) starts from
+every function that touches the service or a getter (283 of them) and the graphics apply. It walks whole function
+bodies (bounds from `.pdata`) and follows the pointer through registers, stack slots, `lea`/`add` offsets and direct
+calls three deep. Reads by functions that only copy or compare blocks do not count:
+- `settings_needs_restart` (0x1422448C0) compares;
+- `settings_commit_block` (0x1423A5B40), the manager's apply and `set` copy;
+- so do the Settings app's whole-part copies, found as functions whose vector loads cover more than 30 offsets.
+
+Of the 119 graphics, advanced graphics and video members, 89 are read.
+
+Nothing reads these (`kUnread` in `runtime/core/title_settings.cpp`):
+- `advancedGraphics`: `asyncComputeEnabled`, `grassLod`, `pedMaxTextureQuality`, `POMQuality`, `rtLODLightShadows`,
+  `shadowLongShadows`, `sharpenIntensity`, `ssroSampleCount`, `transferQueuesEnabled`, `waterReflectionSSR`,
+  `mapMSAA`, and the unnamed `0x60aa515d`;
+- the sharpening the game applies is `profile.display.sharpenIntensity`, read at 0x1404506E0.
+
+These are only copied or compared:
+- `graphics`: `graphicsQualityPreset`, `textureQuality`, `volumetricsQuality`, `waterQuality`;
+- `anisotropicFiltering` (+0x498, `m_c46ab757` in the header), which `settings_needs_restart` compares;
+- `hdrPeakBrightness` and the HDR calibration members around it (+0x474 to +0x48C), which `settings_commit_block`
+  copies;
+- `advancedGraphics`: `scatteringVolumeQuality`, `terrainShadowQuality`, `0x9f9f7544`, `0x0726d16d`;
+- the refresh rate's numerator.
+
+`graphics.hdr`, `hairGpuMemoryBudget` (it sizes the hair GPU buffers, 0x145701E00) and `waterSurfaceWaveSimQuality`
+(the water configuration, 0x145B83070) are read. The 12-10 scan missed them.
+
+Read but unnamed:
+- the 13 floats at `advancedGraphics` +0x48 to +0x78 (block 0x528 to 0x558) are LOD distance multipliers: the apply
+  stores them at 0x147453E20, and 0x144FD0680 scales squared LOD distances by them, per LOD level and object type;
+- `video` `0x7c9e4cac`, `0xe6667002` and `0xf4df495e` (a refresh rate's numerator and denominator) look like the
+  console's display output, display mode and refresh rate.
+
+`settings_needs_restart` names the members whose change needs a restart:
+- `video`: the display mode, resolution, refresh rate, `vSync` and `tripleBuffered`;
+- `graphics`: `taa`, `fsrQuality`, ambient lighting, global illumination, anisotropic filtering, both shadow
+  qualities, reflections, mirrors, subsurface scattering, hair, `hdr`;
+- `advancedGraphics`: `decorationResolutionShift`, `scalingMode`, `motionBlur`, `terrainQuality`,
+  `deepsurfaceQuality`, the volumetrics members, `scatteringVolumeQuality`, `particleLightingQuality`,
+  `shadowSoftShadows`, `terrainShadowQuality`, the water lighting and simulation members, `0x9f9f7544`, `0x0726d16d`.
+
+One path is open. 0x143356B80 copies the whole system part (same layout) for its caller. It is slot +0x108 of the
+interface at global 0x146B16378 (vtable 0x1463F9CD0), and no code calls that slot near a load of the interface:
+scripts may. (The 12-10 notes called it a data-table registration; 0x14AD75AF0 is its `.pdata` entry.) A copy-only
+member read through it would be missed, so a run that changes one is the last word.
+
+`kUnread` members are not written back to `settings.toml` and not offered in the Settings screen.
+
+### The console presets
+
+`presets.zmt` holds five presets, named by their `videoCardDescription`:
+
+| Key | Preset |
+|---|---|
+| 0xCAFED00D | PlayStation5 |
+| 0xDEADBEEF | Xbox Series S |
+| 0xBEEFBABE | Xbox Series X; the only key in the executable, at 0x145B56BD4 |
+| 0xCAFEBABE | PlayStation5 Pro |
+| 0x7C3F7B63 | SafeMode |
+
+The PlayStation5 and Series X presets differ only in that name. Series S has lower textures: `textureQuality` Medium,
+but what applies them is what it sets with it:
+- `textureStreamingQuality` Low, which the apply passes to 0x1421F9650;
+- vehicle and weapon maximum texture quality, each one step lower;
+- `manualMipBias` -1.5.
+
+No code reads `textureQuality` itself, by offset or by its member hash (0x8605863E is only in the parser's
+descriptor).
 
 ## Settings screen
 

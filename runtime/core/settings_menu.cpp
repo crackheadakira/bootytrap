@@ -286,6 +286,7 @@ const Place kPlaces[] = {
     ADV(deepsurfaceQuality),
     ADV(directionalScreenSpaceShadowQuality),
     ADV(furDisplayQuality),
+    ADV(hairGpuMemoryBudget),
     ADV(hairSimulationQuality),
     ADV(lodScale),
     ADV(smallCullThreshold),
@@ -320,6 +321,7 @@ const Place kPlaces[] = {
     ADV_SLIDER(waterReflectionResX, true, 128, 2048, 128),
     ADV_SLIDER(waterReflectionResY, true, 128, 2048, 128),
     ADV_STEPPER(waterSimulationQuality),
+    ADV(waterSurfaceWaveSimQuality),
     ADV(waterTessellationQuality),
     ADV(weaponMaxTextureQuality),
     ADV(worldHeightShadowQuality),
@@ -913,7 +915,7 @@ std::string label_from(const char* name) {
     }
     static const std::unordered_map<std::string, std::string> kUpper = {
         {"rt", "RT"}, {"bvh", "BVH"}, {"lod", "LOD"}, {"vrs", "VRS"}, {"hd", "HD"}, {"pom", "POM"}, {"ssro", "SSRO"},
-        {"fsr", "FSR"}, {"taa", "TAA"}, {"res", "Resolution"}, {"tex", "Texture"}, {"div", "Divisor"}};
+        {"fsr", "FSR"}, {"taa", "TAA"}, {"gpu", "GPU"}, {"res", "Resolution"}, {"tex", "Texture"}, {"div", "Divisor"}};
     std::string out;
     for (std::string w : words) {
         std::string low = w;

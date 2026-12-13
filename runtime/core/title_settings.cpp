@@ -109,14 +109,14 @@ bool managed(std::string_view path) {
 bool unread(std::string_view path) {
     static constexpr std::string_view kUnread[] = {
         "system.graphics.graphicsQualityPreset", "system.graphics.textureQuality", "system.graphics.volumetricsQuality",
-        "system.graphics.waterQuality", "system.graphics.hdr", "system.advancedGraphics.asyncComputeEnabled",
-        "system.advancedGraphics.grassLod", "system.advancedGraphics.hairGpuMemoryBudget",
-        "system.advancedGraphics.pedMaxTextureQuality", "system.advancedGraphics.POMQuality",
+        "system.graphics.waterQuality", "system.advancedGraphics.asyncComputeEnabled",
+        "system.advancedGraphics.grassLod", "system.advancedGraphics.pedMaxTextureQuality",
+        "system.advancedGraphics.POMQuality",
         "system.advancedGraphics.rtLODLightShadows", "system.advancedGraphics.scatteringVolumeQuality",
         "system.advancedGraphics.shadowLongShadows", "system.advancedGraphics.sharpenIntensity",
         "system.advancedGraphics.ssroSampleCount", "system.advancedGraphics.terrainShadowQuality",
         "system.advancedGraphics.transferQueuesEnabled", "system.advancedGraphics.waterReflectionSSR",
-        "system.advancedGraphics.waterSurfaceWaveSimQuality", "system.advancedGraphics.mapMSAA", "system.ai.",
+        "system.advancedGraphics.mapMSAA", "system.ai.",
         "system.audio.", "system.population."};
     for (std::string_view u : kUnread)
         if (path.substr(0, u.size()) == u) return true;
