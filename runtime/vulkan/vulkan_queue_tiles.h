@@ -1,6 +1,7 @@
 // VulkanQueue: tile mappings of sparse resources (UpdateTileMappings, CopyTileMappings, title-texture tiles).
 #pragma once
 
+#include "diag/tracy.h"
 #include "vulkan/vulkan_queue.h"
 #include "vulkan/vulkan_replay.h"
 #include "vulkan/resource_tiling.h"
@@ -169,6 +170,7 @@ inline bool VulkanQueue::bind_tiles(ResourceId id, const std::shared_ptr<SparseR
     info.pSignalSemaphores = &progress_;
     pending_bindings_.push_back(std::move(pending));
     {
+        ZoneScopedN("tile bind");
         std::lock_guard lock(context_.submit_mutex());
         const auto result = vk.vkQueueBindSparse(queue_, 1, &info, VK_NULL_HANDLE);
         if (result != VK_SUCCESS) {

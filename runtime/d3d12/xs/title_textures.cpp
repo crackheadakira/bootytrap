@@ -1,4 +1,5 @@
 // Title textures: textures the title lays out in its own memory, their uploads, refresh and sparse backing.
+#include "diag/tracy.h"
 #include "os/vm.h"
 #include "d3d12/xs/proxy.h"
 #include "memory/readable.h"
@@ -231,6 +232,9 @@ void retire_entry(TitleTextureList::iterator it, const char* why, std::uint64_t 
         const std::uint64_t image = t.resource ? d3d12::image_address_of(t.resource) : 0;
         const bool referenced = log_retire && t.handle && image && rt::memory::readable(t.handle, 4) &&
                                 *reinterpret_cast<const std::uint32_t*>(t.handle) == std::uint32_t(image >> 8);
+        bootytrap::tracy_cpu::message("texture retired 0x%llx %llux%u format %u: %s at 0x%llx size 0x%llx",
+                                      (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
+                                      unsigned(t.desc.Format), why, (unsigned long long)at, (unsigned long long)size);
         if (log_retire)
             BT_INFO("title targets", "retired 0x%llx (%llux%u format %u, image 0x%llx, block 0x%x, view mip %u, "
                     "footprint 0x%llx, swizzle %u)%s: %s at 0x%llx size 0x%llx\n",
@@ -991,6 +995,9 @@ void refresh_title_textures() {
                 g_retired_textures.push_back({t.resource, presents + kRetireAfterPresents,
                                               executes + kRetireAfterExecutes, now + kRetireAfterMs});
             static const bool log_retire = sw::get(sw::LOG_TITLE_TARGETS);
+            bootytrap::tracy_cpu::message("texture retired 0x%llx %llux%u format %u: its pages were unmapped",
+                                          (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
+                                          unsigned(t.desc.Format));
             if (log_retire)
                 BT_INFO("title targets", "retired 0x%llx (%llux%u format %u, image 0x%llx): its pages were unmapped\n",
                         (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,

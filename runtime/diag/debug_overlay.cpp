@@ -1,4 +1,5 @@
 #include "diag/debug_overlay.h"
+#include "diag/tracy.h"
 #include "diag/perf_overlay.h"
 #include "os/window.h"
 
@@ -225,6 +226,16 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
 
     // ---- Recording ---------------------------------------------------------------------------------------------
     record(s, commands, frame, view);
+}
+
+void DebugOverlay::poll_mark(std::uint64_t frame) {
+    if (!rt::keys::pressed(rt::keys::Hotkey::mark)) return;
+    static std::uint32_t marks = 0;
+    ++marks;
+    const double seconds = rt::os::seconds_since_start();
+    tracy_cpu::message("MARK %u (F6) at frame %llu, %.3f s", marks, static_cast<unsigned long long>(frame), seconds);
+    BT_INFO("mark", "MARK %u (F6) at frame %llu, %.3f s since launch\n", marks,
+            static_cast<unsigned long long>(frame), seconds);
 }
 
 // The debug window: time since launch, the swapchain, memory, the layer's CPU sections, pipelines, compiles

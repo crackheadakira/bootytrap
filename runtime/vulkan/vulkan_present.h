@@ -976,6 +976,7 @@ private:
         if (!holding_now_) save_frame(commands, image);
 #ifdef BOOTYTRAP_DEBUG_OVERLAY
         // Both read their hotkeys every present (they take its latched presses), shown or not
+        if (!holding_now_) DebugOverlay::poll_mark(presented_.load());
         const bool debug = DebugOverlay::enabled() && DebugOverlay::shown();
         const bool perf = perf_overlay::enabled() && perf_overlay::shown();
         // the performance numbers: every frame with BOOTYTRAP_PERF_STATS, else only while the overlay is drawn; the

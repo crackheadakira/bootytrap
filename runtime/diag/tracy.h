@@ -4,6 +4,9 @@
 #pragma once
 
 #include <cstddef>
+#include <algorithm>
+#include <cstdio>
+#include <cstdarg>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -31,6 +34,19 @@ struct Runs {
     }
     ~Runs() { end(); }
 };
+// A message on the trace's timeline (printf-style), only while the profiler is connected
+#if defined(__GNUC__)
+__attribute__((format(printf, 1, 2)))
+#endif
+inline void message(const char* format, ...) {
+    if (!tracy::GetProfiler().IsConnected()) return;
+    char text[512];
+    va_list args;
+    va_start(args, format);
+    const int n = std::vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    if (n > 0) TracyMessage(text, std::size_t(std::min(n, int(sizeof text) - 1)));
+}
 }  // namespace bootytrap::tracy_cpu
 #else
 namespace bootytrap::tracy_cpu {
@@ -38,6 +54,7 @@ struct Runs {
     void at(std::size_t, const char*) {}
     void end() {}
 };
+inline void message(const char*, ...) {}
 }  // namespace bootytrap::tracy_cpu
 
 #define ZoneScoped

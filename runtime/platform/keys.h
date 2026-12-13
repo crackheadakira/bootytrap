@@ -46,13 +46,14 @@ inline void set_source(KeyDownFn key_down, HasFocusFn has_focus) {
     g_has_focus = has_focus ? has_focus : window_has_focus;
 }
 
-enum class Hotkey { overlay, capture, dispatch_capture, perf_overlay };
+// mark: a moment the player saw something wrong, on the Tracy timeline and in the log (DebugOverlay::poll_mark)
+enum class Hotkey { overlay, capture, dispatch_capture, perf_overlay, mark };
 
 struct HotkeyDef {
     int virtual_key;
     const char* name;
 };
-inline constexpr std::array<HotkeyDef, 4> kHotkeys{{{VK_F1, "F1"}, {VK_F9, "F9"}, {VK_F8, "F8"}, {VK_F2, "F2"}}};
+inline constexpr std::array<HotkeyDef, 5> kHotkeys{{{VK_F1, "F1"}, {VK_F9, "F9"}, {VK_F8, "F8"}, {VK_F2, "F2"}, {VK_F6, "F6"}}};
 
 inline std::array<std::atomic<bool>, kHotkeys.size()> g_latched{};
 

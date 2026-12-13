@@ -43,6 +43,9 @@ public:
     static bool enabled();
     // Shown with F1 (hidden at boot); call once a present, as it takes the key's latched presses
     static bool shown();
+    // F6 pressed since the last call: a numbered mark on the Tracy timeline and in the log, at presented frame `frame`.
+    // Call once a present, as shown().
+    static void poll_mark(std::uint64_t frame);
     // `debug`: the debug window; `perf`: the performance overlay
     void draw(const OverlayDevice& device, VkCommandBuffer commands, const OverlayFrame& frame, bool debug, bool perf);
 

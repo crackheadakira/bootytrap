@@ -422,6 +422,37 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
             }
             binds.push_back({at, Window::kPage, backing.first, backing.second, 0});
         }
+        {  // on the trace: what this bind maps and unmaps (an unmapped page reads zero: a texture on it reads black)
+            std::size_t mapped = 0, unmapped = 0;
+            char ranges[400];
+            int used = 0;
+            std::uint64_t run_start = 0, run_end = 0;
+            std::size_t runs = 0;
+            const auto flush = [&] {
+                if (run_end > run_start && runs < 8 && used < int(sizeof ranges) - 40)
+                    used += std::snprintf(ranges + used, sizeof ranges - std::size_t(used), " 0x%llx+%llu",
+                                          (unsigned long long)run_start,
+                                          (unsigned long long)((run_end - run_start) / Window::kPage));
+                if (run_end > run_start) ++runs;
+            };
+            ranges[0] = 0;
+            for (const auto& [va, backing] : pages) {
+                if (backing.first) {
+                    ++mapped;
+                    continue;
+                }
+                ++unmapped;
+                if (va != run_end) {
+                    flush();
+                    run_start = va;
+                }
+                run_end = va + Window::kPage;
+            }
+            flush();
+            if (unmapped)
+                bootytrap::tracy_cpu::message("window bind: %zu pages mapped, %zu unmapped in %zu ranges:%s%s", mapped,
+                                              unmapped, runs, ranges, runs > 8 ? " ..." : "");
+        }
         std::vector<VkSparseBufferMemoryBindInfo> infos;
         for (std::size_t k = 0; k < per_buffer.size(); ++k)
             if (!per_buffer[k].empty())
