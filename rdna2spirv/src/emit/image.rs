@@ -1534,8 +1534,10 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     let uv = l.vec_of(l.t.float, &f[..n]);
     let typed = img.view == View::D2
         && (gather || (matches!(kind, "" | "_l" | "_lz") && !clamp && offset.is_none()));
-    // Derivatives before the per-format branch, where they would be taken in divergent control flow
-    let typed_grads = if typed && implicit {
+    // Derivatives before the per-format branch, where they would be taken in divergent control flow. A raw T# reads
+    // without that branch (read_typed) unless d16, so its sample keeps implicit LOD (RADV moves derivatives out of
+    // divergent flow itself: fix_derivs_in_divergent_cf)
+    let typed_grads = if typed && implicit && (!super::raw_descriptors() || img.d16) {
         let vt = l.m.vector(l.t.float, 2);
         Some((l.op(Op::DPdx, vt, &[uv]), l.op(Op::DPdy, vt, &[uv])))
     } else {
