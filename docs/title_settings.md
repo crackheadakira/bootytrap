@@ -129,6 +129,99 @@ member read through it would be missed, so a run that changes one is the last wo
 
 `kUnread` members are not written back to `settings.toml` and not offered in the Settings screen.
 
+### Which levels differ
+
+A second pass (2026-12-14) follows each read value to what it changes: through the setters the graphics apply calls,
+the globals they write, the getters over those and the tables they index. The settings types are applied in the
+Ghidra database (`TS_Quality` = Low, Medium, High, Ultra, Custom, Special; `TS_ScalingMode`), with names for the
+setters and globals (`Trees_SetQuality`, `g_decalQuality` and so on). Tooling, in the parser tree next to `reads.py`:
+- `deps.py`: where each setting goes, and whether code that reads it can run (calls, pointers in data, `lea`);
+- `ghidra_mcp.py` and `decompile_all.py`: the readers decompiled into `decomp/` through the Ghidra MCP server;
+- `sweep.py`: per setting, the lines of those readers that use it (`sweep/<setting>.txt`).
+
+Every function that reads a setting, or a global the apply leaves it in, can run: it is called, jumped to, pointed to
+from data, or its address is taken with `lea` (registered as a callback). Not one setting is dead that way, so the
+question is which levels differ.
+
+All four levels differ:
+- `graphics`:
+  - `directionalShadowQuality`: map size 1536, 1280, 2048, 4096 (0x1463DEFF8, through 0x141CE8BB0); Low is larger
+    than Medium;
+  - `globalIlluminationQuality`: presets of 0x100 bytes at 0x146B4D760, each pair differing in 20 to 44 dwords;
+  - `hairQuality`: -1, 0, 1, 1.25 (0x14633DEAC), and a flag set at Ultra only;
+  - `localShadowQuality`: map size 384, 512, 512, 1024 (0x1463DEF88); High is set apart by tests above Medium and
+    above High, and Ultra by its own flag;
+  - `mirrorQuality`: rows of 7 values at 0x1468BEC10 (scale 0.5, 0.75, 1, 1; the other fields differ at every level);
+  - `tessellation`: a branch per level in `Tessellation_SetQuality`;
+- `advancedGraphics`:
+  - `bvhQuality`: a case per level in 0x145C137B0;
+  - `deepsurfaceQuality`: pairs 0.5/0.25, 0.5/0.5, 1/1, 2/2 (0x1465223C0, 0x1465223D0);
+  - `hairSimulationQuality`: step counts 40, 80, 100, 120 and 6, 7, 8, 10;
+  - `shadowSoftShadows`: 2, 7, 11, 12;
+  - `textureStreamingQuality`: `TexStream_SetQuality` sets about 20 flags, apart for 0, 1, 2 and 3;
+  - `treeQuality`: 0.075, 0.075, 0.225, 0.3 and 1, 1, 1.5, 2 (`Trees_SetQuality`), 0.1, 0.4, 1, 1
+    (`Trees_SetQualityB`), and a flag above Low;
+  - `waterTessellationQuality`, `waterSimulationQuality`, `waterSurfaceWaveSimQuality`, `volumetricsLightingQuality`,
+    `volumetricsRaymarchQuality` (below);
+- `ambientLightingQuality` (its table, below).
+
+Fewer levels than the menu offers:
+- two (Low, and the rest): `lightingQuality`, `reflectionQuality`, `alphaTransmission`, `rtDirectionalShadows`,
+  `rtLocalShadows`, `shadowGrassShadows`, `waterLightingQuality`, `particleLightingQuality` (its table, below);
+- two (Low and Medium, High and Ultra): `subsurfaceScatterQuality`, `decalQuality` (High stretches the decal distance
+  by 1.5), `furDisplayQuality`;
+- three: `taa` (Low is off, Medium its own mode, High and Ultra the same), `terrainQuality` (clamped to High),
+  `imposterQuality` (Low and Medium the same), `particleQuality`'s effect lists (`_lo`, the default, `_hi` from High
+  on; taken once, at startup);
+- `fsrQuality`: the upscaler apply only tests it against 0.
+
+Live, without levels to compare:
+- values: `gamma` (brightness 1.6 + gamma × 0.0533), `lodScale`, `smallCullThreshold`, `maxTexUpgradesPerFrame`,
+  `lensFlaresScreenResDivExponent`, `motionBlurLimit`, `motionBlurScale`, `decorationResolutionShift`,
+  `vehicleLodBias`, `manualMipBias`, `worldHeightShadowQuality` and `directionalScreenSpaceShadowQuality` (both 0 to 1,
+  blending about ten parameters), `waterReflectionResX` and `waterReflectionResY`;
+- switches: `damageModelsEnabled`, `motionBlur`, `rtDynamicShadows`, `shadowAlphaTintedShadows`,
+  `shadowParticleShadows`, `sharpenEnabled`, `treeTessellationEnabled`, `vrsEnabled`,
+  `volumetricsRaymarchResolutionUnclamped`;
+- read, levels not followed: `shadowAlphaShadowQuality` (a resolution shift, 0x14328F660), `hairGpuMemoryBudget`
+  (buffer sizes, 0x140CBD480 and 0x140CBD460), `pedPropMaxTextureQuality` (one reader, 0x142789F70),
+  `timecycleQuality` (one reader, 0x1452A9E6B).
+
+`graphics.textureQuality`, `volumetricsQuality` and `waterQuality` have no reader past the copies: they are group
+settings, which the game's own menu probably expands into the advanced members. They do nothing written alone.
+
+What else writes the apply's globals:
+- startup defaults, before the apply: ambient lighting Medium (`AmbientLighting_StaticInit`), `lodScale` 1.0
+  (`LodScale_StaticInit`), particles (`Particles_StaticInit`);
+- `g_treeQualityParamA` is also set from a tunable (hash 0xB6698708) in `Trees_LoadTunables`, 0x1457816B0; whether
+  that runs before or after the apply is not known.
+
+The apply's copy of `deepsurfaceQuality` (`g_deepsurfaceQualityCopy`) goes in a circle: its only readers pass it back
+to `Tessellation_SetQuality`, which only stores it. The setting works through its direct readers,
+`DeepSurface_ApplyQuality` (0x1457DB5E0) and 0x1415EA180.
+
+In the Ghidra database, 11 functions the block reaches through a call take `TS_System *` (0x140CC38A0, 0x145701E00,
+0x145B83070 and others), so their reads show as members.
+
+Some level tables are `.data` with no file bytes. Static code fills them about 15 s into a run and they do not change
+after (`BOOTYTRAP_SETTINGS_TABLES=1`, `runtime/diag/settings_tables.cpp`, run 2026-12-14):
+- `ambientLightingQuality` (0x1487674B8): four distinct rows;
+- `volumetricsRaymarchQuality` (0x148420C40) and `volumetricsLightingQuality` (0x148420D80, 0x200 to 0x800 first):
+  four distinct rows each;
+- `terrainQuality` (0x1484DB710): three distinct rows, Ultra clamped to High;
+- `particleLightingQuality` (0x14A924774, 0x2C per level): Low differs, and Medium, High and Ultra hold the same
+  values in every field the readers use (0x144E6BF80, 0x14578A760), so two levels;
+- `particleQuality` (0x14A9246F8): each row holds its own level number.
+
+Water, followed from the configuration 0x145B83070 fills (copied to 0x1476B8994):
+- `waterSimulationQuality` sizes its grid 64 << (level + 1), 128 to 1024 (0x1406EE020);
+- `waterSurfaceWaveSimQuality` sizes its grid 64 << (level + 2), 256 to 2048 (0x145ECD810).
+
+`vehicleMaxTextureQuality`, `vehicleHDCount` and `weaponMaxTextureQuality` go into streaming request configurations of
+one type (the texture cap at +0x28): the vehicle one at 0x14908F6D0, the weapon one at 0x14A9E89E8, inside the weapon
+requests at 0x14A9E89A8. The streaming code reads them through a pointer, so no read by address shows which levels
+differ. `vehicleHDCount` has direct readers (0x1456B5089, 0x14581440E).
+
 ### The console presets
 
 `presets.zmt` holds five presets, named by their `videoCardDescription`:
