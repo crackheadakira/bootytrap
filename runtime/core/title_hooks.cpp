@@ -14,6 +14,10 @@
 #include "diag/copy_heaps.h"
 #include "diag/copy_ledger.h"
 #include "diag/file_watch.h"
+#include "diag/pool2_census.h"
+#include "diag/ui_census.h"
+#include "diag/settings_tables.h"
+#include "diag/ui_ghost.h"
 #include "diag/pool_access.h"
 #include "diag/wait_census.h"
 #include "memory/pool_roles.h"
@@ -61,6 +65,10 @@ bool install(std::uint8_t* base, std::size_t size) {
         return false;
     }
     bootytrap::pool_roles::install(base);
+    bootytrap::pool2_census::install(base);
+    bootytrap::ui_census::install(base);
+    bootytrap::ui_ghost::install(base);
+    bootytrap::settings_tables::install(base);
     rt::memory::note_title_allocation(base, size, rt::memory::Owner::image);
     bootytrap::game_patches::install(base);
     bootytrap::intro_skip::install(base);

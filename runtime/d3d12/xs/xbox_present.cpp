@@ -1,4 +1,5 @@
 #include "d3d12/xs/xbox_present.h"
+#include "diag/ui_census.h"
 
 #include "vulkan/vulkan_present.h"
 #include "core/title_settings.h"
@@ -140,6 +141,16 @@ HRESULT XboxPresentation::PresentX(UINT plane_count, const XboxPresentPlaneParam
             log_once(logged_resource_count_, "PresentX plane with ResourceCount other than 1: not implemented, refused");
             return DXGI_ERROR_UNSUPPORTED;
         }
+    }
+    // DEBUG: with BOOTYTRAP_UI_CENSUS=1 the planes' resources, to match the UI targets diag/ui_census.cpp logs
+    if (bootytrap::ui_census::on()) {
+        static ID3D12Resource* last[2]{};
+        for (UINT i = 0; i < plane_count && i < 2; ++i)
+            if (planes[i].ppResources[0] != last[i]) {
+                last[i] = planes[i].ppResources[0];
+                BT_INFO_FIRST(16, "ui census", "PresentX plane %u: resource %p (flags 0x%x, %u planes)\n", i,
+                              static_cast<void*>(last[i]), static_cast<unsigned>(planes[i].Flags), plane_count);
+            }
     }
     // Only a token that was never handed out is refused. Null, stale and repeated tokens are presented anyway (what the
     // console does with them is unmeasured, and a title that does it must not freeze); each kind is logged once.
