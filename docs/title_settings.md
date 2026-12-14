@@ -314,6 +314,26 @@ reflection resolution, lens flare divisor, decoration resolution shift). The tit
 the row maker gives quality rows (0xFF1C2A78), the stepper every other quality row has. `graphics.waterQuality`, which
 nothing reads, is tagged for the Graphics tab too and comes off it (it showed unnamed, its value Custom past its range).
 
+Quality rows offer the levels the game tells apart ("Which levels differ"), with a range on the member and a help line:
+- Low and High (range 0..2, step 2): lighting, reflections, alpha transmission, both ray traced shadows, grass
+  shadows, water lighting, particle lighting, subsurface scattering, decals, fur;
+- up to High (0..2): TAA, terrain, particles;
+- the title's data gives the float slider (kind 1, float range 0..1) to `alphaTransmission`, `deepsurfaceQuality`,
+  `furDisplayQuality`, `hairSimulationQuality`, `imposterQuality` and `weaponMaxTextureQuality`; those rows never
+  showed. Ours answer kind 2, the stepper, as for `bvhQuality` and `waterSimulationQuality`, and five of them show now.
+
+Open, parked: `imposterQuality` never shows. The walk visits it, its enum is the quality enum (description 0x146C3812D,
+enum at +0x2C = 0x146D70D18, which the row factory 0x1423A1050 handles), its attributes match `deepsurfaceQuality`'s,
+which shows, and answering kind 2 or hiding the float range changed nothing. Next: whether the factory returns a row
+for it, and if so why the page never binds it.
+
+When its row is made, a level the row does not offer becomes its equal among those offered (`Place::snap`: Medium to
+High where only Low differs, Medium to Low and Ultra to High where they pair), which the game draws the same. The
+stepper's "n / count" comes from 0x1423A3770 as value - min and max - min, without the step: its two calls of
+0x1423A38E0 (index hash 0x3DBCF2F4, count 0x3790F4F2) go through `publish_in_steps`, which divides both by the step on
+rows whose range is ours. It finds the range from row +0x40, the member reference (row +0x50 is the enum's type data),
+whose +8 is the member's description; its first field is our range object on those rows.
+
 Value names of the quality rows: the row maker writes a value-name list id at row +0x58 (0xFF1C2A78 for the quality
 enum), after the row base has read the kind attribute, so no attribute changes it; another id written there shows that
 list's names (test70). The lists are `platform:/data/ui/loose/valueConversions.zmt` (data.rpf entry 505, PSIN: a

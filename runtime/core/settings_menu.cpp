@@ -22,8 +22,10 @@
 #include <cerrno>
 #include <cstring>
 
+#include "core/code_hooks.h"
 #include "core/log.h"
 #include "core/title_settings_block.h"
+#include "os/vm.h"
 #include "os/window.h"
 #include "os/win32_types.h"
 
@@ -214,7 +216,20 @@ struct Place {
     // a setting of ours: the row's value lives here, not in the title's block; `offset` is then only its key, past the
     // block, and the row is made from a member of our own (walk_hook, inject_rows)
     std::int32_t* store = nullptr;
+    // a quality row offering fewer levels than the enum (`range`): each level's equal among those offered, written
+    // over the member when its row is made (docs/title_settings.md, "Which levels differ")
+    const std::int8_t* snap = nullptr;
 };
+
+// Quality levels the game tells apart (docs/title_settings.md, "Which levels differ"), by Low, Medium, High, Ultra,
+// Custom, Special
+constexpr std::int8_t kLowOrAbove[6] = {0, 2, 2, 2, 4, 5};  // only Low differs: Low and High offered
+constexpr std::int8_t kTwoPairs[6] = {0, 0, 2, 2, 4, 5};    // Low as Medium, High as Ultra: Low and High offered
+constexpr std::int8_t kUpToHigh[6] = {0, 1, 2, 2, 4, 5};    // Ultra as High
+constexpr const char* kLowOrAboveHelp = "The game only tells Low apart from the levels above it, so Low and High are offered.";
+constexpr const char* kTwoPairsHelp =
+    "The game treats Low and Medium alike, and High and Ultra alike, so Low and High are offered.";
+constexpr const char* kUpToHighHelp = "The game treats Ultra as High, so the levels stop at High.";
 
 #define SYS(part, member) \
     static_cast<std::uint16_t>(offsetof(Block, system) + offsetof(System, part) + offsetof(decltype(System::part), member))
@@ -245,22 +260,29 @@ const Place kPlaces[] = {
     {SYS(advancedGraphics, scalingMode), "advancedGraphics.scalingMode", kHidden, 0, {}},  // shown as Render Scale
     // Graphics: the title's own members (placed only for their labels, which the console text tables lack)
 #define GFX(member, label) {SYS(graphics, member), "graphics." #member, kGraphicsTab, kGraphicsPage, {}, label}
+#define GFX_LEVELS(member, label, min, max, step, snap, help)                                                       \
+    {SYS(graphics, member), "graphics." #member, kGraphicsTab, kGraphicsPage, {true, min, max, step}, label, false, \
+     nullptr, 0, help, 0, nullptr, snap}
     GFX(gamma, "Gamma"),
     GFX(ambientLightingQuality, "Ambient Lighting"),
     GFX(directionalShadowQuality, "Sun Shadows"),
     GFX(globalIlluminationQuality, "Global Illumination"),
     GFX(hairQuality, "Hair"),
-    GFX(lightingQuality, "Lighting"),
+    GFX_LEVELS(lightingQuality, "Lighting", 0, 2, 2, kLowOrAbove, kLowOrAboveHelp),
     GFX(localShadowQuality, "Local Light Shadows"),
     GFX(mirrorQuality, "Mirrors"),
-    GFX(particleQuality, "Particles"),
-    GFX(reflectionQuality, "Reflections"),
-    GFX(subsurfaceScatterQuality, "Subsurface Scattering"),
-    {SYS(graphics, taa), "graphics.taa", kGraphicsTab, kGraphicsPage, {}, "Anti-Aliasing (TAA)", false, nullptr, 0,
+    GFX_LEVELS(particleQuality, "Particles", 0, 2, 1, kUpToHigh,
+               "The game treats Ultra as High, so the levels stop at High. Its effect lists are chosen at startup."),
+    GFX_LEVELS(reflectionQuality, "Reflections", 0, 2, 2, kLowOrAbove, kLowOrAboveHelp),
+    GFX_LEVELS(subsurfaceScatterQuality, "Subsurface Scattering", 0, 2, 2, kTwoPairs, kTwoPairsHelp),
+    {SYS(graphics, taa), "graphics.taa", kGraphicsTab, kGraphicsPage, {true, 0, 2, 1}, "Anti-Aliasing (TAA)", false,
+     nullptr, 0,
      "Temporal anti-aliasing. Low turns the temporal pass off (sharper but jagged edges) and with it FSR, which builds "
-     "on it; below 100% Render Scale the image is then enlarged without it."},
+     "on it; below 100% Render Scale the image is then enlarged without it. The game treats Ultra as High.",
+     0, nullptr, kUpToHigh},
     GFX(tessellation, "Tessellation"),
 #undef GFX
+#undef GFX_LEVELS
     // Graphics: the title's members nothing reads come off it
     {SYS(graphics, graphicsQualityPreset), "graphics.graphicsQualityPreset", kHidden, 0, {}},
     {SYS(graphics, textureQuality), "graphics.textureQuality", kHidden, 0, {}},
@@ -273,21 +295,26 @@ const Place kPlaces[] = {
 #define ADV_STEPPER(member)                                                                                           \
     {SYS(advancedGraphics, member), "advancedGraphics." #member, kGraphicsTab, kAdvancedSection, {}, nullptr, false,   \
      nullptr, 0, nullptr, 2}
+// kind 2, the stepper the quality rows get by default: the title's data gives some of them the float slider, and
+// those rows never showed (test 12-14)
+#define ADV_LEVELS(member, min, max, step, snap, help)                                                               \
+    {SYS(advancedGraphics, member), "advancedGraphics." #member, kGraphicsTab, kAdvancedSection, {true, min, max, step}, \
+     nullptr, false, nullptr, 0, help, 2, nullptr, snap}
 #define ADV_SLIDER(member, ...)                                                                                       \
     {SYS(advancedGraphics, member), "advancedGraphics." #member, kGraphicsTab, kAdvancedSection, {__VA_ARGS__},      \
      nullptr, false, nullptr, 0, nullptr, 1}
-    ADV(alphaTransmission),
+    ADV_LEVELS(alphaTransmission, 0, 2, 2, kLowOrAbove, kLowOrAboveHelp),
     ADV_STEPPER(bvhQuality),
     ADV(damageModelsEnabled),
-    ADV(decalQuality),
+    ADV_LEVELS(decalQuality, 0, 2, 2, kTwoPairs, kTwoPairsHelp),
     {SYS(advancedGraphics, decorationResolutionShift), "advancedGraphics.decorationResolutionShift", kGraphicsTab,
      kAdvancedSection, {true, 0, 3, 1}, "Decoration Resolution Shift", false, nullptr, 0,
      "Halves the decoration render targets per step: 0 = 2048, 1 = 1024, 2 = 512, 3 = 256 pixels.", 1},
-    ADV(deepsurfaceQuality),
+    ADV_STEPPER(deepsurfaceQuality),
     ADV(directionalScreenSpaceShadowQuality),
-    ADV(furDisplayQuality),
+    ADV_LEVELS(furDisplayQuality, 0, 2, 2, kTwoPairs, kTwoPairsHelp),
     ADV(hairGpuMemoryBudget),
-    ADV(hairSimulationQuality),
+    ADV_STEPPER(hairSimulationQuality),
     ADV(lodScale),
     ADV(smallCullThreshold),
     ADV_SLIDER(maxTexUpgradesPerFrame, true, 1, 64, 1),
@@ -296,39 +323,40 @@ const Place kPlaces[] = {
     ADV(motionBlur),
     ADV(motionBlurLimit),
     ADV(motionBlurScale),
-    ADV(particleLightingQuality),
+    ADV_LEVELS(particleLightingQuality, 0, 2, 2, kLowOrAbove, kLowOrAboveHelp),
     ADV(pedPropMaxTextureQuality),
-    ADV(rtDirectionalShadows),
-    ADV(rtLocalShadows),
+    ADV_LEVELS(rtDirectionalShadows, 0, 2, 2, kLowOrAbove, kLowOrAboveHelp),
+    ADV_LEVELS(rtLocalShadows, 0, 2, 2, kLowOrAbove, kLowOrAboveHelp),
     ADV(rtDynamicShadows),
     ADV(shadowAlphaShadowQuality),
     ADV(shadowAlphaTintedShadows),
-    ADV(shadowGrassShadows),
+    ADV_LEVELS(shadowGrassShadows, 0, 2, 2, kLowOrAbove, kLowOrAboveHelp),
     ADV(shadowParticleShadows),
     ADV(shadowSoftShadows),
     ADV(sharpenEnabled),
-    ADV(terrainQuality),
+    ADV_LEVELS(terrainQuality, 0, 2, 1, kUpToHigh, kUpToHighHelp),
     ADV(treeQuality),
     ADV(treeTessellationEnabled),
-    ADV(imposterQuality),
+    ADV(imposterQuality),  // never on the tab: the title makes no row for it (open, see docs/title_settings.md)
     ADV(vehicleLodBias),
     ADV(vehicleMaxTextureQuality),
     ADV_SLIDER(vehicleHDCount),
     ADV(volumetricsLightingQuality),
     ADV(volumetricsRaymarchQuality),
     ADV(volumetricsRaymarchResolutionUnclamped),
-    ADV(waterLightingQuality),
+    ADV_LEVELS(waterLightingQuality, 0, 2, 2, kLowOrAbove, kLowOrAboveHelp),
     ADV_SLIDER(waterReflectionResX, true, 128, 2048, 128),
     ADV_SLIDER(waterReflectionResY, true, 128, 2048, 128),
     ADV_STEPPER(waterSimulationQuality),
     ADV(waterSurfaceWaveSimQuality),
     ADV(waterTessellationQuality),
-    ADV(weaponMaxTextureQuality),
+    ADV_STEPPER(weaponMaxTextureQuality),
     ADV(worldHeightShadowQuality),
     ADV(vrsEnabled),
     ADV(timecycleQuality),
     ADV(manualMipBias),
 #undef ADV
+#undef ADV_LEVELS
 #undef ADV_SLIDER
 #undef ADV_STEPPER
     {SYS(physics, quality), "physics.quality", kGraphicsTab, kAdvancedSection, {}, "Physics Quality"},
@@ -474,6 +502,36 @@ std::uint64_t RT_CALLBACK range_third(AttrObject* a) {
 }
 const AttrVtable kRangeVtable{&range_has, &range_get, &range_third};
 
+// A stepper's "n / count": 0x1423A3770 publishes the row's index (value - min, hash 0x3DBCF2F4, row +0x78) and count
+// (max - min, hash 0x3790F4F2, row +0x7C) through 0x1423A38E0, without the step. Its two calls come here: a row whose
+// range is ours and steps by more than 1 publishes them in steps. The row's member reference is at row +0x40 (row
+// +0x50 is the enum's type data): an object whose +8 is the member's description, the first field of which our range
+// object took (the title's own attribute object on every other row)
+constexpr std::uint32_t kPublishRva = 0x23A38E0;
+constexpr std::uint32_t kPublishIndexCallRva = 0x23A3829, kPublishCountCallRva = 0x23A384C;
+constexpr std::uint32_t kIndexHash = 0x3DBCF2F4, kCountHash = 0x3790F4F2;
+using Publish = std::uint64_t(RT_CALLBACK*)(std::int32_t* slot, std::int32_t value, void* context, std::uint32_t hash);
+Publish g_publish = nullptr;
+
+std::uint64_t RT_CALLBACK publish_in_steps(std::int32_t* slot, std::int32_t value, void* context, std::uint32_t hash) {
+    const std::size_t back = hash == kIndexHash ? 0x78 : (hash == kCountHash ? 0x7C : 0);
+
+    if (back) {
+        const auto* row = reinterpret_cast<const std::uint8_t*>(slot) - back;
+        const auto* reference = *reinterpret_cast<const std::uintptr_t* const*>(row + 0x40);
+
+        if (reference && reference[1]) {
+            const auto* range = *reinterpret_cast<const RangeObject* const*>(reference[1]);
+
+            if (range && range->vtable == &kRangeVtable && range->step > 1) {
+                value /= range->step;
+            }
+        }
+    }
+
+    return g_publish(slot, value, context, hash);
+}
+
 // Puts (or updates) a range object on a description; the member type picks the attributes. UI thread only.
 void keep_range(AttrObject** description, std::int32_t min, std::int32_t max, std::int32_t step) {
     static std::unordered_map<AttrObject**, RangeObject*> objects;
@@ -616,6 +674,16 @@ bool writable(void* at) {
 std::uint64_t place_row(void* context, void** reference, const Place* place, AttrObject** description,
                         const std::uint8_t* block) {
     void* walked[3] = {reference[0], reference[1], reference[2]};
+
+    // a level the row does not offer becomes its equal among those it does: the game draws both the same
+    if (place->snap) {
+        std::int32_t& level = value_of(const_cast<std::uint8_t*>(block), *place);
+
+        if (level >= 0 && level < 6) {
+            level = place->snap[level];
+        }
+    }
+
     if (place->picker) {
         // the row steps through the modes in a value of ours; settings_page_value_changed writes the chosen mode
         const auto& v = reinterpret_cast<const Block*>(block)->system.video.resolutionFullscreen;
@@ -984,6 +1052,44 @@ std::uintptr_t hook(std::uint32_t rva, const std::uint8_t* entry, std::size_t le
     return original;
 }
 
+// The stepper's index and count calls go through publish_in_steps (rel32 calls retargeted at a thunk near them)
+void redirect_publish(std::uint8_t* base) {
+    const auto target = reinterpret_cast<std::uintptr_t>(base) + kPublishRva;
+
+    for (const auto rva : {kPublishIndexCallRva, kPublishCountCallRva}) {
+        std::int32_t rel;
+        std::memcpy(&rel, base + rva + 1, 4);
+
+        if (base[rva] != 0xE8 || reinterpret_cast<std::uintptr_t>(base + rva + 5) + rel != target) {
+            BT_WARN("settings menu", "stepper publish call at RVA 0x%x is not the expected one: counts keep the step\n", rva);
+            return;
+        }
+    }
+
+    auto* thunk = bootytrap::hooks::make_jump_thunk(base + kPublishIndexCallRva, reinterpret_cast<const void*>(&publish_in_steps));
+
+    if (!thunk) {
+        BT_WARN("settings menu", "no thunk near the stepper publish calls: counts keep the step\n");
+        return;
+    }
+
+    g_publish = reinterpret_cast<Publish>(target);
+
+    for (const auto rva : {kPublishIndexCallRva, kPublishCountCallRva}) {
+        rt::os::vm::Protect old{};
+
+        if (!rt::os::vm::protect(base + rva, 5, rt::os::vm::kReadWriteExecute, &old)) {
+            BT_WARN("settings menu", "stepper publish call at RVA 0x%x not writable\n", rva);
+            continue;
+        }
+
+        const auto rel = std::int32_t(reinterpret_cast<std::intptr_t>(thunk) - reinterpret_cast<std::intptr_t>(base + rva + 5));
+        std::memcpy(base + rva + 1, &rel, 4);
+        rt::os::vm::protect(base + rva, 5, old);
+        rt::os::vm::flush_code(base + rva, 5);
+    }
+}
+
 }  // namespace
 
 void install(std::uint8_t* base) {
@@ -1006,6 +1112,7 @@ void install(std::uint8_t* base) {
              reinterpret_cast<std::uintptr_t>(&account_service_hook), "the account service (start screen Settings)"));
     g_add_tab = reinterpret_cast<AddTab>(hook(kAddTabRva, kAddTabEntry, sizeof(kAddTabEntry),
                                               reinterpret_cast<std::uintptr_t>(&add_tab_hook), "settings_page_add_tab"));
+    redirect_publish(base);
     if (g_add_tab)
         BT_INFO("settings menu", "Video and Graphics tabs, %zu member(s) placed, %zu text(s)%s\n", std::size(kPlaces),
                 g_texts.size(), g_text_find ? "" : " (not served: the text find is not hooked)");
